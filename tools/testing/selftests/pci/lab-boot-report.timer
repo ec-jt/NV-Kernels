@@ -1,0 +1,10 @@
+[Unit]
+Description=Capture PCI and GPU diagnostics once after boot
+
+[Timer]
+OnBootSec=3min
+AccuracySec=1s
+Unit=lab-boot-report.service
+
+[Install]
+WantedBy=timers.target

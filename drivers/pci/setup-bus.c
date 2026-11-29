@@ -1379,6 +1379,19 @@ static void lab_bus_mem_floor(struct pci_bus *bus, struct resource *b_res,
 	pci_dev_res_free_list(&resources);
 }
 
+static void lab_np_minimum(struct pci_bus *bus, bool optional_pass,
+			   resource_size_t *required, resource_size_t *optional)
+{
+	resource_size_t floor = 24ULL << 20;
+
+	/* An empty slot must not evict the BARs of an enumerated GPU. */
+	if (list_empty(&bus->devices))
+		*required = 0;
+	else
+		*required = max(*required, floor);
+	*optional = optional_pass ? max(*optional, floor) : 0;
+}
+
 /**
  * pbus_size_mem() - Size the memory window of a given bus
  *
@@ -1483,20 +1496,15 @@ static void pbus_size_mem(struct pci_bus *bus, struct resource *b_res,
 					  win_align);
 	}
 
-	/* Keep the legacy 24 MiB NP minimum for unassigned lab windows. */
+	/* Empty-slot growth is optional, including on the final retry pass. */
 	if (bus->self &&
 	    lab_np_floor_target(bus->self) &&
 	    b_res == &bus->self->resource[PCI_BRIDGE_MEM_WINDOW]) {
-		resource_size_t floor_np = 24ULL << 20;
-
-		if (size0 < floor_np)
-			size0 = floor_np;
-		if (size1 < floor_np)
-			size1 = floor_np;
+		lab_np_minimum(bus, !!realloc_head, &size0, &size1);
 		add_align = max(add_align, min_align);
 		pci_info(bus->self,
-			 "LAB|NP-FLOOR: %lluMiB min, sized %llu/%lluMiB (raw=%lluMiB)\n",
-			 (unsigned long long)(floor_np >> 20),
+			 "LAB|NP-FLOOR: empty=%d required=%lluMiB optional=%lluMiB (raw=%lluMiB)\n",
+			 list_empty(&bus->devices),
 			 (unsigned long long)(size0 >> 20),
 			 (unsigned long long)(size1 >> 20),
 			 (unsigned long long)(size >> 20));

@@ -1692,6 +1692,8 @@ static void pci_restore_pcie_state(struct pci_dev *dev)
 	pcie_capability_write_word(dev, PCI_EXP_RTCTL, cap[i++]);
 	pcie_capability_write_word(dev, PCI_EXP_DEVCTL2, cap[i++]);
 	pcie_capability_write_word(dev, PCI_EXP_LNKCTL2, cap[i++]);
+	if (pci_lab_gpu_gen3_cap(dev))
+		pci_warn(dev, "LAB|GPU-GEN3 restore cap failed\n");
 	pcie_capability_write_word(dev, PCI_EXP_SLTCTL2, cap[i++]);
 }
 
@@ -4547,6 +4549,35 @@ static int pcie_wait_for_link_status(struct pci_dev *pdev,
 	return -ETIMEDOUT;
 }
 
+/* Reapply a boot-selected cap without initiating a reset or retrain. */
+int pci_lab_gpu_gen3_cap(struct pci_dev *dev)
+{
+	u16 ctl, verify, target;
+
+	if (!dev->lab_gpu_gen3)
+		return 0;
+	if (pcie_capability_read_word(dev, PCI_EXP_LNKCTL2, &ctl) ||
+	    ctl == 0xffff)
+		goto failed;
+	target = ctl & PCI_EXP_LNKCTL2_TLS;
+	if (!target || target > PCI_EXP_LNKCTL2_TLS_64_0GT)
+		goto failed;
+	/* Keep an existing Gen1/Gen2 restriction; this is only a ceiling. */
+	if (target <= PCI_EXP_LNKCTL2_TLS_8_0GT)
+		return 0;
+	ctl = (ctl & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_8_0GT;
+	if (pcie_capability_write_word(dev, PCI_EXP_LNKCTL2, ctl) ||
+	    pcie_capability_read_word(dev, PCI_EXP_LNKCTL2, &verify) ||
+	    verify != ctl)
+		goto failed;
+	pci_info(dev, "LAB|GPU-GEN3 target capped at 8.0 GT/s\n");
+	return 0;
+failed:
+	pci_warn(dev, "LAB|GPU-GEN3 target cap failed; config inaccessible or invalid\n");
+	return -EIO;
+}
+EXPORT_SYMBOL_GPL(pci_lab_gpu_gen3_cap);
+
 /**
  * pcie_retrain_link - Request a link retrain and wait for it to complete
  * @pdev: Device whose link to retrain.
@@ -4567,6 +4598,10 @@ static int pcie_wait_for_link_status(struct pci_dev *pdev,
 int pcie_retrain_link(struct pci_dev *pdev, bool use_lt)
 {
 	int rc;
+
+	rc = pci_lab_gpu_gen3_cap(pdev);
+	if (rc)
+		return rc;
 
 	/*
 	 * Ensure the updated LNKCTL parameters are used during link

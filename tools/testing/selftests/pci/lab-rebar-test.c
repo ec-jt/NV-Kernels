@@ -23,6 +23,7 @@ struct list_head {
 };
 
 #define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+#define list_empty(head) ((head)->next == (head))
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_for_each_entry(pos, head, member) \
@@ -166,6 +167,36 @@ int main(void)
 {
 	struct resource np = {0}, pref = {0};
 	struct pci_dev c[8];
+	struct pci_bus empty;
+	resource_size_t required = 2 * MIB, optional = 2 * MIB;
+
+	empty.devices.next = empty.devices.prev = &empty.devices;
+	lab_np_minimum(&empty, true, &required, &optional);
+	assert(required == 0 && optional == 24 * MIB);
+	/* Final retry must discard generic hotplug growth as well as the floor. */
+	required = 2 * MIB;
+	lab_np_minimum(&empty, false, &required, &optional);
+	assert(required == 0 && optional == 0);
+
+	/* One GPU + empty port: 65 MiB required, 89 MiB only if space allows. */
+	for (int reverse = 0; reverse < 2; reverse++) {
+		c[reverse] = child(65 * MIB, 64 * MIB, &np);
+		c[!reverse] = child(0, MIB, &np);
+		c[!reverse].resource.extra = 24 * MIB;
+		check(c, 2, &np, true, 65 * MIB, 89 * MIB);
+		c[!reverse].resource.disabled = true;
+		check(c, 2, &np, false, 65 * MIB, 65 * MIB);
+	}
+	/* Preserve the management BAR: 72 MiB fits the observed 73 MiB gap. */
+	c[0] = child(4 * MIB, 4 * MIB, &np);
+	c[1] = child(65 * MIB, 64 * MIB, &np);
+	c[1].resource.extra = 24 * MIB;
+	check(c, 2, &np, true, 72 * MIB, 96 * MIB);
+	check(c, 2, &np, false, 72 * MIB, 72 * MIB);
+	list_add_tail(&c[0].bus_list, &empty.devices);
+	required = optional = 4 * MIB;
+	lab_np_minimum(&empty, true, &required, &optional);
+	assert(required == 24 * MIB && optional == 24 * MIB);
 
 	/* Same mixed switch, either downstream port ordering: 89, not 129 MiB. */
 	c[0] = child(24 * MIB, MIB, &np);
@@ -226,6 +257,6 @@ int main(void)
 	c[6].assignable = false;
 	c[7].resource.flags = 0;
 	check(c, 8, &np, false, 64 * MIB, 64 * MIB);
-	puts("PASS: 12 C resource-sorting and alignment-floor cases");
+	puts("PASS: resource sorting, alignment floors and empty-port retry cases");
 	return 0;
 }

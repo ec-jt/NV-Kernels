@@ -135,6 +135,132 @@ static bool pcie_lbms_seen(struct pci_dev *dev, u16 lnksta)
 	return lnksta & PCI_EXP_LNKSTA_LBMS;
 }
 
+/* Independent from the software-hotplug opt-in; never enable ports globally. */
+#define LAB_GPU_GEN3_MAX 16
+struct lab_gpu_gen3_address {
+	unsigned int domain, bus, slot, function;
+	bool matched;
+};
+static struct lab_gpu_gen3_address lab_gpu_gen3_ports[LAB_GPU_GEN3_MAX];
+static unsigned int lab_gpu_gen3_count;
+static bool lab_gpu_gen3_invalid;
+
+static int __init lab_gpu_gen3_setup(char *str)
+{
+	struct lab_gpu_gen3_address parsed[LAB_GPU_GEN3_MAX] = {};
+	unsigned int count = 0, i;
+	char *entry;
+
+	if (lab_gpu_gen3_invalid || lab_gpu_gen3_count || !str || !*str)
+		goto invalid;
+	while ((entry = strsep(&str, ","))) {
+		struct lab_gpu_gen3_address *a;
+
+		if (count == LAB_GPU_GEN3_MAX || strlen(entry) != 12 ||
+		    entry[4] != ':' || entry[7] != ':' || entry[10] != '.')
+			goto invalid;
+		for (i = 0; i < 12; i++)
+			if (i != 4 && i != 7 && i != 10 && hex_to_bin(entry[i]) < 0)
+				goto invalid;
+		a = &parsed[count];
+		if (sscanf(entry, "%4x:%2x:%2x.%1x", &a->domain, &a->bus,
+			   &a->slot, &a->function) != 4 || a->slot > 31 ||
+		    a->function > 7)
+			goto invalid;
+		for (i = 0; i < count; i++)
+			if (parsed[i].domain == a->domain && parsed[i].bus == a->bus &&
+			    parsed[i].slot == a->slot && parsed[i].function == a->function)
+				goto invalid;
+		count++;
+	}
+	memcpy(lab_gpu_gen3_ports, parsed, count * sizeof(parsed[0]));
+	lab_gpu_gen3_count = count;
+	pr_info("LAB|GPU-GEN3 accepted %u port(s); matching pending\n", count);
+	return 1;
+invalid:
+	lab_gpu_gen3_count = 0;
+	lab_gpu_gen3_invalid = true;
+	pr_warn("LAB|GPU-GEN3 invalid/repeated allowlist; policy disabled\n");
+	return 1;
+}
+__setup("lab_gpu_gen3=", lab_gpu_gen3_setup);
+
+static void quirk_lab_gpu_gen3(struct pci_dev *dev)
+{
+	u32 link_cap;
+	u16 flags, status;
+	unsigned int i;
+	bool retrained = false;
+	int ret;
+
+	if (!lab_gpu_gen3_count || lab_gpu_gen3_invalid ||
+	    !dmi_match(DMI_SYS_VENDOR, "GIGABYTE") ||
+	    !dmi_match(DMI_PRODUCT_NAME, "G292-Z20-00") ||
+	    !dmi_match(DMI_BOARD_NAME, "MZ22-G20-00") ||
+	    dev->vendor != 0x11f8 || dev->device != 0x4052 ||
+	    dev->class >> 8 != PCI_CLASS_BRIDGE_PCI ||
+	    !pci_is_pcie(dev) || pci_pcie_type(dev) != PCI_EXP_TYPE_DOWNSTREAM)
+		return;
+	for (i = 0; i < lab_gpu_gen3_count; i++) {
+		struct lab_gpu_gen3_address *a = &lab_gpu_gen3_ports[i];
+
+		if ((int)a->domain == pci_domain_nr(dev->bus) && a->bus == dev->bus->number &&
+		    a->slot == PCI_SLOT(dev->devfn) && a->function == PCI_FUNC(dev->devfn))
+			break;
+	}
+	if (i == lab_gpu_gen3_count)
+		return;
+	if (pcie_capability_read_word(dev, PCI_EXP_FLAGS, &flags) ||
+	    pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &link_cap) ||
+	    flags == 0xffff || link_cap == 0xffffffff ||
+	    (flags & PCI_EXP_FLAGS_VERS) < 2 || !(flags & PCI_EXP_FLAGS_SLOT) ||
+	    !(link_cap & PCI_EXP_LNKCAP_DLLLARC) ||
+	    (link_cap & PCI_EXP_LNKCAP_SLS) < PCI_EXP_LNKCAP_SLS_8_0GB) {
+		pci_warn(dev, "LAB|GPU-GEN3 port capabilities invalid; policy refused\n");
+		return;
+	}
+	dev->lab_gpu_gen3 = 1;
+	lab_gpu_gen3_ports[i].matched = true;
+	ret = pci_lab_gpu_gen3_cap(dev);
+	if (ret)
+		return;
+	if (pcie_capability_read_word(dev, PCI_EXP_LNKSTA, &status) ||
+	    status == 0xffff) {
+		pci_warn(dev, "LAB|GPU-GEN3 link status unavailable\n");
+		return;
+	}
+	/* HEADER runs before children are enumerated or their drivers bind. */
+	if ((status & PCI_EXP_LNKSTA_DLLLA) &&
+	    (status & PCI_EXP_LNKSTA_CLS) > PCI_EXP_LNKSTA_CLS_8_0GB) {
+		retrained = true;
+		ret = pcie_retrain_link(dev, false);
+		if (pcie_capability_read_word(dev, PCI_EXP_LNKSTA, &status) ||
+		    status == 0xffff)
+			ret = -EIO;
+		if (!ret && (!(status & PCI_EXP_LNKSTA_DLLLA) ||
+			     (status & PCI_EXP_LNKSTA_CLS) > PCI_EXP_LNKSTA_CLS_8_0GB))
+			ret = -EIO;
+	}
+	pci_info(dev, "LAB|GPU-GEN3 policy matched; retrained=%d rc=%d LnkSta=%#06x\n",
+		 retrained, ret, status);
+}
+DECLARE_PCI_FIXUP_HEADER(0x11f8, 0x4052, quirk_lab_gpu_gen3);
+
+static int __init lab_gpu_gen3_unmatched(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < lab_gpu_gen3_count; i++) {
+		const struct lab_gpu_gen3_address *a = &lab_gpu_gen3_ports[i];
+
+		if (!a->matched)
+			pr_warn("LAB|GPU-GEN3 unmatched port %04x:%02x:%02x.%u\n",
+				a->domain, a->bus, a->slot, a->function);
+	}
+	return 0;
+}
+late_initcall(lab_gpu_gen3_unmatched);
+
 /*
  * Retrain the link of a downstream PCIe port by hand if necessary.
  *

@@ -45,7 +45,8 @@ def main():
         assignment.index("__pci_bus_size_bridges(bus, add_list)")
 
     functions = "\n\n".join(function(source, name) for name in (
-        "pci_dev_res_free_list", "pdev_sort_resources", "lab_bus_mem_floor"))
+        "pci_dev_res_free_list", "pdev_sort_resources", "lab_bus_mem_floor",
+        "lab_np_minimum"))
     harness = (HERE / "lab-rebar-test.c").read_text()
     harness = harness.replace("/* INSERT_KERNEL_FUNCTIONS */", functions)
     with tempfile.TemporaryDirectory(prefix="lab-rebar-test-") as directory:

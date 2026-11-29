@@ -1,0 +1,14 @@
+[Unit]
+Description=Capture PCI and GPU boot diagnostics
+After=systemd-journald.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lab-boot-report --output-dir /var/lib/lab-boot-report
+StateDirectory=lab-boot-report
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

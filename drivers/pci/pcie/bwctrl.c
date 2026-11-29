@@ -147,6 +147,9 @@ int pcie_set_target_speed(struct pci_dev *port, enum pci_bus_speed speed_req,
 	if (WARN_ON_ONCE(!pcie_valid_speed(speed_req)))
 		return -EINVAL;
 
+	if (port->lab_gpu_gen3 && speed_req > PCIE_SPEED_8_0GT)
+		speed_req = PCIE_SPEED_8_0GT;
+
 	if (bus && bus->cur_bus_speed == speed_req)
 		return 0;
 

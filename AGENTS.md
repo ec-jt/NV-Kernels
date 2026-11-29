@@ -1,12 +1,15 @@
 # NV-Kernels PCI lab maintenance guide
 
-Current work: rebar-aer-bmc, based on the validated USB/BMC and AER test commits.
-Release kernel: 7.0.0-rebar-aer-bmc.
+Current release: 7.0.0-hotplug-gpu, based on experimental/rebar-switchtec-hotplug.
+See [HOTPLUG-GPU-RELEASE.md](HOTPLUG-GPU-RELEASE.md) for build inputs,
+hardware validation and retained limitations.
 The opt-in Switchtec hotplug experiment is documented in
 [SWITCHTEC-HOTPLUG.md](SWITCHTEC-HOTPLUG.md). It must not be enabled globally
 or treated as permission for powered physical GPU replacement. Retain the
 released kernel as the default during candidate testing.
-Use configs/config-7.0.0-rebar-aer-bmc for this release; see AER-TEST.md for the
+The Gen3/empty-port recovery changes and boot reports are documented
+in [SWITCHTEC-GEN3-RECOVERY.md](SWITCHTEC-GEN3-RECOVERY.md).
+Use configs/config-7.0.0-hotplug-gpu for this release; see AER-TEST.md for the
 AER boot validation and remaining GPU root-port capability limitation.
 The optional upstream AER software injector is built as a module; it is not
 loaded by default. See AER-INJECTION-TEST.md for the corrected-event test.
@@ -32,7 +35,8 @@ material, not a patch recipe or a statement of the current implementation.
   logic can release a window when an actual resource request fails.
 - Unassigned lab windows use descending-alignment post-sizing floors, with
   separate required and optional resource accounting. The legacy 24 MiB NP
-  minimum remains. The primary upstream size accumulation is unchanged.
+  minimum remains for populated buses; empty-port growth is optional in the
+  recovery candidate. The primary upstream size accumulation is unchanged.
 - GPU branches are detected by their devices and ancestry, not fixed bus
   addresses or a fixed number of GPUs per switch.
 - The NP-relief quirks retain their SATA entries. USB controllers are excluded
@@ -80,7 +84,8 @@ additional storage controllers. NVMe is not matched.
 
 ## Configuration and boot parameters
 
-Use the tested configuration in
+Use [`configs/config-7.0.0-hotplug-gpu`](configs/config-7.0.0-hotplug-gpu).
+The earlier mixed-topology reference is
 [`configs/config-7.0.0-rebar-mixed-5070ti-5090`](configs/config-7.0.0-rebar-mixed-5070ti-5090).
 Preserve BTF, IOMMUFD, and the built-in AST driver. Check the generated release
 after changing the local-version setting; cached build configuration can retain

@@ -3436,6 +3436,17 @@ Kernel parameters
 
 	l3cr=		[PPC]
 
+	lab_gpu_gen3=	[PCI] Experimental GPU-facing Switchtec port speed cap.
+			Format: dddd:bb:ss.f[,dddd:bb:ss.f...], up to 16 ports.
+			Select downstream ports, not GPU endpoint BDFs. Only
+			GIGABYTE G292-Z20-00 / MZ22-G20-00 with 11f8:4052 and
+			the required PCIe slot/link capabilities is supported.
+			Cap the selected links at 8.0 GT/s during enumeration
+			and kernel recovery. Keep existing lower targets.
+			Invalid, duplicate or repeated options disable the
+			entire policy. Does not enable software hotplug or
+			automatic GPU teardown. See SWITCHTEC-GEN3-RECOVERY.md.
+
 	lapic		[X86-32,APIC,EARLY] Enable the local APIC even if BIOS
 			disabled it.
 

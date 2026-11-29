@@ -102,6 +102,10 @@ static int board_added(struct controller *ctrl)
 			      INDICATOR_NOOP);
 
 	/* Check link training status */
+	retval = pci_lab_gpu_gen3_cap(ctrl->pcie->port);
+	if (retval)
+		goto err_exit;
+
 	retval = pciehp_check_link_status(ctrl);
 	if (retval)
 		goto err_exit;

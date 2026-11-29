@@ -1,5 +1,8 @@
 # Experimental Switchtec GPU hotplug
 
+The unbuilt Gen3 and empty-port recovery follow-up is documented in
+[SWITCHTEC-GEN3-RECOVERY.md](SWITCHTEC-GEN3-RECOVERY.md).
+
 Initial test candidate: `7.0.0-rebar-hotplug-test1`.
 Kernel name: `7.0.0-hotplug`. Default: **disabled**.
 Guarded package revision: `7.0.0-2+hotplug` (kernel build #2).
