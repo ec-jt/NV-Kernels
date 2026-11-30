@@ -1,0 +1,31 @@
+[Unit]
+Description=PCIe fault identification and bounded evidence recorder
+After=local-fs.target systemd-journald.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/lab-pcie-watch.py
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=15
+KillMode=control-group
+User=root
+UMask=0077
+Nice=15
+CPUQuota=10%
+MemoryMax=256M
+TasksMax=32
+LimitFSIZE=16777216
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+PrivateTmp=yes
+StateDirectory=lab-pcie-watch
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/lab-pcie-watch
+
+[Install]
+WantedBy=multi-user.target

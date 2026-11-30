@@ -1,0 +1,325 @@
+"""One bounded, audited branch recovery with source-specific quarantine.
+
+After draining starts, an exception leaves persistent workload holds.
+Preflight rejection changes no workload state. There is no reboot path,
+counter clearing, live BAR writing, firmware write, or reset retry loop.
+"""
+import fcntl,hashlib,json,os,re,subprocess,time,traceback
+from pathlib import Path
+from policy import workload_subset
+from enrollment_config import metadata_complete
+
+ROOT=Path('/sys/bus/pci/devices')
+STATE=Path('/var/lib/lab-gpu-recover')
+BDF=re.compile(r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]')
+
+def read(path):
+ try:return Path(path).read_text().strip()
+ except OSError:return None
+def atomic(path,value):
+ path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+ tmp=path.with_suffix(path.suffix+'.tmp')
+ with tmp.open('w') as f:
+  os.chmod(tmp,0o600);f.write(json.dumps(value,indent=2)+'\n');f.flush();os.fsync(f.fileno())
+ os.replace(tmp,path)
+ fd=os.open(path.parent,os.O_RDONLY)
+ try:os.fsync(fd)
+ finally:os.close(fd)
+def pci():
+ return {p.name:{'vendor':read(p/'vendor'),'device':read(p/'device'),'class':read(p/'class'),'resource':read(p/'resource'),'driver':(p/'driver').resolve().name if (p/'driver').exists() else None,'path':str(p.resolve())} for p in ROOT.iterdir()}
+def aer():return {str(p):read(p) for p in ROOT.glob('*/aer_*') if p.is_file()}
+def assigned(v):return v[0]>0 and v[1]>=v[0] and v[2]&0x200 and not v[2]&(0x20000000|0x10000000)
+
+class Executor:
+ def __init__(self,enrollment,plan,canary=False):
+  self.e=enrollment;self.plan=plan;self.canary=canary
+  self.w=STATE/('attempt-'+str(time.time_ns()));self.w.mkdir(parents=True,mode=0o700)
+  self.r={'started':time.time(),'passed':False,'phase':'created','plan':plan,'canary':canary,'commands':[]}
+  self.save()
+ def save(self):atomic(self.w/'result.json',self.r)
+ def phase(self,name):self.r['phase']=name;self.save();print(name,flush=True)
+ def run(self,args,timeout=45,check=True):
+  entry={'time':time.time(),'args':list(map(str,args)),'state':'started'};self.r['commands'].append(entry);self.save()
+  try:
+   p=subprocess.run(['timeout','-k','3',str(timeout),*map(str,args)],capture_output=True,text=True,timeout=timeout+6)
+   entry.update(state='finished',rc=p.returncode,out=p.stdout,err=p.stderr);self.save()
+   if check and p.returncode:raise RuntimeError(json.dumps(entry))
+   return p.stdout.strip()
+  except subprocess.TimeoutExpired:
+   entry.update(state='timed_out');self.save();raise
+ def identity(self):
+  assert read('/sys/class/dmi/id/product_uuid')==self.e['host_uuid']
+  assert read('/proc/sys/kernel/random/boot_id')==self.e['boot']
+ def write(self,p):self.identity();self.run(['python3','-c','import pathlib,sys;pathlib.Path(sys.argv[1]).write_text("1\\n")',str(p)],60)
+ def reg(self,port,offset):
+  v=self.run(['setpci','-s',port,'CAP_EXP+'+offset+'.w'],10)
+  assert re.fullmatch('[0-9a-fA-F]{4}',v) and v.lower()!='ffff';return int(v,16)
+ def config_valid(self,bdf):
+  try:
+   with (ROOT/bdf/'config').open('rb') as f:c=f.read(64)
+   return len(c)==64 and c[:2]!=b'\xff\xff' and (read(ROOT/bdf/'class')!='0x060400' or c[0x19]!=0)
+  except OSError:return False
+ def start_kernel_log_window(self):
+  log=self.run(['journalctl','-k','-b','-n','1','--show-cursor','--no-pager'],30)
+  cursors=re.findall(r'^-- cursor: (.+)$',log,re.M)
+  assert len(cursors)==1,'Cannot delimit recovery kernel evidence'
+  self.r['kernel_log_cursor']=cursors[0];self.save()
+ def check_kernel_log_window(self):
+  log=self.run(['journalctl','-k','-b','--after-cursor='+self.r['kernel_log_cursor'],'--no-pager'],30)
+  assert not re.search(r'NVRM: Xid|DPC: containment|Uncorrected|device recovery failed|I/O error|RmInitAdapter.*fail|BUG:|Oops:|UBSAN:|WARNING: CPU:',log,re.I),log
+ def gpu(self):
+  value=self.run(['nvidia-smi','--query-gpu=uuid,pci.bus_id,gpu_recovery_action,pcie.link.width.current','--format=csv,noheader,nounits'],30)
+  g={}
+  for line in value.splitlines():
+   u,b,a,w=map(str.strip,line.split(','));g[u]={'bdf':b[-12:].lower(),'action':a,'width':int(w)}
+  return g
+ def resource_check(self,gpus):
+  allocations=[]
+  for u,g in gpus.items():
+   p=ROOT/g['bdf'];assert self.config_valid(p.name)
+   bars=[tuple(int(x,16) for x in l.split()) for l in read(p/'resource').splitlines()]
+   baseline=[tuple(int(x,16) for x in l.split()) for l in self.e['pci'][p.name]['resource'].splitlines()]
+   for index,bar in enumerate(bars[:2]):
+    assert assigned(bar),(p.name,bar)
+    assert assigned(baseline[index]) and bar[1]-bar[0]>=baseline[index][1]-baseline[index][0],(p.name,index,'GPU BAR capacity shrank')
+    assert all(bar[1]<start or end<bar[0] for start,end in allocations),(p.name,index,'GPU BAR allocations overlap')
+    allocations.append(bar[:2])
+    for parent in p.resolve().parents:
+     if not BDF.fullmatch(parent.name):continue
+     assert self.config_valid(parent.name)
+     wins=[tuple(int(x,16) for x in l.split()) for l in read(parent/'resource').splitlines()][7:]
+     assert any(assigned(w) and bool(w[2]&0x2000)==bool(bar[2]&0x2000) and w[0]<=bar[0]<=bar[1]<=w[1] for w in wins),(p.name,parent.name)
+ def services(self):
+  result={}
+  for line in self.run(['systemctl','list-units','--all','--plain','--no-legend']).splitlines():
+   u=line.split()[0]
+   if u.endswith(('.service','.timer','.path','.socket')) and (u.startswith(('disc-','nvidia','brigid','dcgm','snap.dcgm','lab-pcie-watch','switchtec-fleet-recorder','barfix139-')) or u in ('docker.service','docker.socket','install-p2p-kernel.service','geforce-gds-verify.service')):
+    result[u]=dict(x.split('=',1) for x in self.run(['systemctl','show',u,'-p','LoadState','-p','ActiveState','-p','SubState','-p','UnitFileState']).splitlines())
+  return result
+ @staticmethod
+ def binding(c):
+  env=dict(x.split('=',1) for x in (c['Config'].get('Env') or []) if '=' in x)
+  value=env.get('NVIDIA_VISIBLE_DEVICES')
+  req=c['HostConfig'].get('DeviceRequests') or []
+  devices=c['HostConfig'].get('Devices') or []
+  if c['HostConfig'].get('Privileged') or any('nvidia' in str(x).lower() for x in devices):return None
+  requested=[]
+  for r in req:
+   ids=r.get('DeviceIDs') or []
+   if not ids or r.get('Count',0) or not all(x.startswith('GPU-') for x in ids):return None
+   requested.extend(ids)
+  if value is not None:
+   values=[] if value in ('none','void','') else value.split(',')
+   if not all(v.startswith('GPU-') for v in values):return None
+   if req and set(requested)!=set(values):return None
+   return values
+  if req:return requested
+  if c['HostConfig'].get('Runtime')=='nvidia':return None
+  return []
+ def guard(self,unit,marker):
+  p=Path('/etc/systemd/system')/(unit+'.d')/'98-lab-gpu-recover.conf'
+  text='[Unit]\nConditionPathExists=!'+str(marker)+'\n'
+  if p.exists():assert p.read_text()==text
+  else:p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text)
+  self.r.setdefault('guards',{})[unit]={'path':str(p),'text':text};self.save()
+ def preflight_workloads(self):
+  self.phase('capturing')
+  ids=self.run(['docker','ps','-aq','--no-trunc']).splitlines()
+  cs=json.loads(self.run(['docker','inspect',*ids],90,False)) if ids else []
+  running=self.run(['docker','ps','-q','--no-trunc']).splitlines()
+  self.r['uninspectable_stopped_container_ids']=metadata_complete(ids,running,cs)
+  assert not any(c['State']['Running'] and c['HostConfig'].get('AutoRemove') for c in cs)
+  self.r['containers']=[{'id':c['Id'],'name':c['Name'],'running':c['State']['Running'],'health':c['State'].get('Health',{}).get('Status'),'policy':c['HostConfig']['RestartPolicy'],'gpu_uuids':self.binding(c)} for c in cs]
+  atomic(self.w/'containers.private.json',cs);self.save()
+  # Driver teardown stops Docker host-wide. Do not silently include
+  # running CPU/storage containers in a GPU-only maintenance authorisation.
+  cpu=[c['name'] for c in self.r['containers'] if c['running'] and c['gpu_uuids']==[] and 'decider' not in c['name']]
+  assert not cpu,('Unmanaged running CPU/storage containers require manual recovery',cpu)
+  jobs=self.run(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader'],30)
+  for line in jobs.splitlines():
+   pid=line.split(',')[0].strip()
+   assert pid.isdigit(), 'GPU process enumeration failed'
+   group=read(Path('/proc')/pid/'cgroup')
+   assert group is None or any(cid in group for cid in running),'Native GPU jobs require manual maintenance'
+  for folder in ('/etc/modprobe.d','/run/modprobe.d'):
+   for path in Path(folder).glob('*.conf'):
+    assert not re.search(r'^\s*install\s+nvidia(?:_uvm|_fs)?\s',path.read_text(),re.M), 'Existing NVIDIA module admission block requires manual recovery'
+  return cs
+ def capture_and_drain(self):
+  self.preflight_workloads()
+  self.r['services']=self.services();self.r['pci_before']=pci();self.r['aer_before']=aer();self.save()
+  self.run(['journalctl','-k','-b','--no-pager','-n','3000'],40)
+  self.r['drain_started']=True;self.phase('draining');(STATE/'HOLD').write_text('One recovery attempt in progress; do not auto-rearm.\n')
+  for u,s in self.r['services'].items():
+   if s['LoadState']=='loaded' and not s['UnitFileState'].startswith('masked'):self.guard(u,STATE/'HOLD')
+  self.run(['systemctl','daemon-reload'])
+  for u,s in sorted(self.r['services'].items(),key=lambda x:0 if x[0].endswith(('.timer','.path')) else 1):
+   if u not in ('docker.service','docker.socket') and s['ActiveState'] in ('active','activating'):self.run(['systemctl','stop',u],65)
+  for c in self.r['containers']:
+   if c['policy']['Name']!='no':self.run(['docker','update','--restart=no',c['id']],25)
+  for c in sorted(self.r['containers'],key=lambda c:0 if 'decider' in c['name'] else 1):
+   if c['running']:self.run(['docker','stop','--time','60',c['id']],90)
+  assert not self.run(['docker','ps','-q'])
+  self.run(['systemctl','stop','docker.socket','docker.service'],100)
+  devices=[str(p) for p in Path('/dev').glob('nvidia*') if p.is_char_device()]+[str(p) for p in Path('/dev').glob('switchtec*')]
+  self.run(['fuser','-v',*devices],20,False);last=self.r['commands'][-1]
+  assert last['rc']==1 and not last['out'].strip() and not last['err'].strip(),'GPU or switch management users remain'
+ def isolate(self):
+  self.identity();self.start_kernel_log_window();self.phase('driver_teardown')
+  assert not any(Path('/sys/module',m).exists() for m in ['nvidia_drm','nvidia_modeset'])
+  block=Path('/run/modprobe.d/98-lab-gpu-recover.conf');assert not block.exists();block.parent.mkdir(parents=True,exist_ok=True)
+  block.write_text('install nvidia /bin/false\ninstall nvidia_uvm /bin/false\ninstall nvidia_fs /bin/false\n')
+  self.r['module_block']=str(block);self.save()
+  for m in ['nvidia_fs','nvidia_uvm','nvidia']:
+   if Path('/sys/module',m).exists():self.run(['modprobe','-r',m],60)
+  assert not any(Path('/sys/module',m).exists() for m in ['nvidia','nvidia_uvm','nvidia_fs'])
+  plan=self.plan;root=ROOT/plan['root_port'];usp=ROOT/plan['upstream'];mgmt=ROOT/plan['management'];port=ROOT/plan['source_port']
+  assert read(root/'vendor')==self.e['pci'][root.name]['vendor'] and self.config_valid(root.name)
+  actual={p.name for p in ROOT.iterdir() if root.resolve() in p.resolve().parents}
+  allowed={b for b,v in self.e['pci'].items() if '/'+root.name+'/' in v['path']}
+  assert actual<=allowed and {usp.name,mgmt.name,port.name}<=allowed
+  assert all(v['vendor'] in ('0x11f8','0x10de') for b,v in self.e['pci'].items() if b in allowed)
+  rebuild=self.canary or not self.config_valid(usp.name) or not self.config_valid(port.name)
+  self.r['branch_rebuild']=rebuild;self.r['branch_scope']=sorted(allowed);self.save()
+  if rebuild:
+   # Only enroll fully populated, preallocated branches. Never grow into a
+   # working sibling's MMIO space, and never scan an electrically down link.
+   assert read(root/'resource')==self.e['pci'][root.name]['resource'],'Root allocation changed'
+   self.phase('rebuilding_gpu_branch')
+   for p in [usp,mgmt]:
+    if p.exists():self.write(p/'remove')
+   assert not [p for p in ROOT.iterdir() if root.resolve() in p.resolve().parents]
+   self.write(root/'reset_subordinate');time.sleep(3)
+   assert int(read(root/'current_link_width') or 0)>0,'Root link did not return; do not rescan'
+   with (root/'config').open('rb') as f:cfg=f.read(64)
+   assert cfg[0x19] and cfg[0x19]==int(plan['upstream'][5:7],16)
+   self.write(Path('/sys/class/pci_bus')/f'0000:{cfg[0x19]:02x}'/'rescan')
+   self.run(['udevadm','settle','--timeout=30'],35)
+   now=pci()
+   for b,v in self.r['pci_before'].items():
+    if b not in allowed:
+     # NVIDIA is deliberately unloaded; resource identity must be exact.
+     assert b in now and all(now[b][k]==v[k] for k in ('vendor','device','class','resource')),(b,'Outside-branch allocation changed')
+  self.phase('isolating_source_connection')
+  assert self.config_valid(port.name) and read(port/'vendor')=='0x11f8' and read(port/'device')=='0x4052'
+  assert port.resolve().parent.name==usp.name
+  assert (self.reg(port.name,'02')>>4)&15==6
+  self.r['port_control_before']=self.reg(port.name,'10');self.save()
+  self.run(['setpci','-s',port.name,'CAP_EXP+10.w=0010:0010'],10);time.sleep(1)
+  children=[p for p in ROOT.iterdir() if port.resolve() in p.resolve().parents]
+  assert all(read(p/'vendor')=='0x10de' for p in children)
+  for p in sorted(children,key=lambda p:p.name,reverse=True):
+   assert not (p/'driver').exists(),('Unexpected bound GPU/audio driver',p.name)
+   self.write(p/'remove')
+  assert not [p for p in ROOT.iterdir() if port.resolve() in p.resolve().parents]
+  assert self.reg(port.name,'10')&0x10
+  atomic(STATE/'QUARANTINE',{'host_uuid':self.e['host_uuid'],'boot':self.e['boot'],'plan':plan,'attempt':str(self.w),'runtime_only':True,'reboot_requires_revalidation':True})
+  block.unlink()
+  for m in ['nvidia','nvidia_uvm']+(['nvidia_fs'] if self.e.get('nvidia_fs') else []):self.run(['modprobe',m],90)
+  self.run(['udevadm','settle','--timeout=30'],35)
+ def validate(self,roundtrip):
+  self.phase('validating_survivors');g=self.gpu()
+  assert set(g)==set(self.plan['expected_survivors']) and all(x['action']=='None' for x in g.values()),g
+  assert all(x['bdf']==self.e['gpus'][u]['bdf'] and x['width']>=self.e['gpus'][u]['width'] for u,x in g.items())
+  self.resource_check(g);before=aer();self.r['validation_started']=time.time();self.r['cuda_tests']=[];self.save()
+  for u,x in g.items():self.r['cuda_tests'].append(json.loads(self.run(['python3','-c',roundtrip,x['bdf']],35)))
+  self.r['peer_tests']=[]
+  byroot={}
+  for u,x in g.items():byroot.setdefault(self.e['gpus'][u]['root_port'],[]).append(x['bdf'])
+  for pair in byroot.values():
+   if len(pair)==2:
+    out=self.run([self.e['peer_check'],*pair],65);assert out.count('PASS 64MiB peer copy')==2;self.r['peer_tests'].append(pair)
+  for p in Path('/sys/class/switchtec').glob('*'):self.run(['switchtec','info','/dev/'+p.name],20)
+  assert len(list(Path('/sys/class/switchtec').glob('*')))==4
+  time.sleep(30);assert self.gpu()==g
+  after=aer();changes={k:{'before':v,'after':after.get(k)} for k,v in before.items() if after.get(k)!=v}
+  assert not {k:v for k,v in changes.items() if 'nonfatal' in k or 'fatal' in k},changes
+  self.check_kernel_log_window()
+  self.r['survivors']=g;self.r['validation_aer_changes']=changes;self.save()
+ def release(self,u):
+  g=self.r.get('guards',{}).get(u)
+  if g:
+   p=Path(g['path'])
+   if not p.exists():return
+   assert p.read_text()==g['text'];p.unlink()
+ def admit_validated_survivors(self):
+  # Keep automatic launchers quarantined before releasing the host-wide hold.
+  # The persistent boot guard also tests HOLD, so it must be removed before
+  # Docker can start. Container restart policies are still disabled here.
+  q=json.loads((STATE/'QUARANTINE').read_text())
+  assert q['attempt']==str(self.w) and q['boot']==self.e['boot']
+  assert set(self.r['survivors'])==set(self.plan['expected_survivors'])
+  for u in self.r['services']:
+   if u.startswith(('disc-','brigid','install-p2p','geforce-gds')):
+    self.release(u);self.guard(u,STATE/'QUARANTINE')
+  self.run(['systemctl','daemon-reload'])
+  (STATE/'HOLD').unlink()
+  self.r['survivor_admission_opened']=True;self.save()
+ def restore_survivors(self):
+  self.phase('restoring_survivor_workloads')
+  selected=workload_subset(self.r['containers'],self.plan['expected_survivors'],self.plan['quarantine_gpu_uuid'])
+  launcher_ids={c['id'] for c in self.r['containers'] if 'decider' in c['name']}
+  failed_ids={c['id'] for c in self.r['containers'] if self.plan['quarantine_gpu_uuid'] in (c['gpu_uuids'] or [])}
+  unknown_ids={c['id'] for c in self.r['containers'] if c['gpu_uuids'] is None}
+  selected['restart']=[cid for cid in selected['restart'] if cid not in launcher_ids]
+  selected['quarantine']=sorted(set(selected['quarantine'])|launcher_ids|failed_ids)
+  selected['unresolved']=sorted(set(selected['unresolved'])|unknown_ids);self.r['workload_selection']=selected;self.save()
+  self.admit_validated_survivors()
+  first=['nvidia-persistenced.service','nvidia-cdi-refresh.service','nvidia-cdi-refresh.path','docker.socket','docker.service']
+  for u in first:self.release(u)
+  self.run(['systemctl','daemon-reload'])
+  if 'nvidia-cdi-refresh.service' in self.r['services']:self.run(['systemctl','start','nvidia-cdi-refresh.service'],90)
+  for u in first:
+   if self.r['services'].get(u,{}).get('ActiveState')=='active':self.run(['systemctl','start',u],120)
+  assert not self.run(['docker','ps','-q'])
+  for c in self.r['containers']:
+   if c['id'] in selected['quarantine']+selected['unresolved']:continue
+   p=c['policy'];value=p['Name']+(':'+str(p['MaximumRetryCount']) if p['Name']=='on-failure' and p['MaximumRetryCount'] else '')
+   self.run(['docker','update','--restart='+value,c['id']],25)
+  for cid in selected['restart']:self.run(['docker','start',cid],120)
+  started=time.monotonic();deadline=started+300
+  while True:
+   current=self.gpu();assert set(current)==set(self.plan['expected_survivors']) and all(x['action']=='None' for x in current.values())
+   cs=json.loads(self.run(['docker','inspect',*selected['restart']],60)) if selected['restart'] else []
+   assert all(c['State']['Running'] for c in cs)
+   if time.monotonic()-started>=30 and all(c['State'].get('Health',{}).get('Status') in (None,'healthy') for c in cs):break
+   assert time.monotonic()<deadline,'Workload health timeout';time.sleep(10)
+  for u,s in self.r['services'].items():
+   if u in first:continue
+   if u.startswith(('disc-','brigid','install-p2p','geforce-gds')):
+    self.release(u);self.guard(u,STATE/'QUARANTINE');continue
+   self.release(u)
+  assert not (STATE/'HOLD').exists();self.run(['systemctl','daemon-reload'])
+  for u,s in self.r['services'].items():
+   if s['ActiveState']=='active' and not u.startswith(('disc-','brigid','install-p2p','geforce-gds')):self.run(['systemctl','start',u],90)
+  self.check_kernel_log_window()
+  self.r['passed']=True;self.phase('partial_recovery_validated')
+ def execute(self,roundtrip,on_locked=None):
+  self.identity();assert self.plan['action'] in ('isolate_recover','hold')
+  lock=open('/run/lock/danucore-gpu-maintenance.lock','a+');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+  try:
+   self.identity()
+   if on_locked:on_locked(self)
+   self.capture_and_drain()
+   if self.plan['action']=='hold':
+    self.r['hold_reason']=self.plan['reason'];self.phase('held_for_ambiguous_gpu_fault')
+   else:self.isolate();self.validate(roundtrip);self.restore_survivors()
+  except Exception as exc:
+   if not self.r.get('drain_started'):
+    self.r.update(error=str(exc),traceback=traceback.format_exc());self.phase('preflight_rejected');return self.r
+   self.r.update(error=str(exc),traceback=traceback.format_exc());(STATE/'HOLD').write_text('Recovery failed; one attempt used. Inspect evidence before rearming.\n')
+   # Re-establish this attempt's launch holds, even if restoration had begun.
+   for u,g in self.r.get('guards',{}).items():
+    p=Path(g['path']);p.parent.mkdir(parents=True,exist_ok=True);p.write_text(g['text'])
+   self.run(['systemctl','daemon-reload'],check=False)
+   if self.run(['systemctl','is-active','docker.service'],check=False)=='active':
+    active=self.run(['docker','ps','-q'],check=False).splitlines()
+    if active:self.run(['docker','stop','--time','30',*active],120,False)
+   self.run(['systemctl','stop','docker.socket','docker.service'],120,False)
+   self.phase('held_after_failure')
+  finally:
+   for u,s in (self.r.get('services',{}) if self.r.get('drain_started') else {}).items():
+    if s['ActiveState']=='active' and u.startswith(('lab-pcie-watch','switchtec-fleet-recorder')):
+     self.release(u);self.run(['systemctl','daemon-reload'],check=False);self.run(['systemctl','start',u],60,False)
+   self.r['finished']=time.time();self.save()
+  return self.r

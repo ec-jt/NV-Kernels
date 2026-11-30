@@ -472,7 +472,8 @@ struct pci_dev {
 	unsigned int	is_physfn:1;
 	unsigned int	is_virtfn:1;
 	unsigned int	is_hotplug_bridge:1;
-	unsigned int	lab_gpu_gen3:1;		/* Opt-in downstream link cap */
+	unsigned int	lab_gpu_gen3:1;		/* Boot-selected link speed cap */
+	unsigned int	lab_gpu_isolate:1;	/* Boot-selected port quarantine */
 	unsigned int	is_pciehp:1;
 	unsigned int	shpc_managed:1;		/* SHPC owned by shpchp */
 	unsigned int	is_thunderbolt:1;	/* Thunderbolt controller */

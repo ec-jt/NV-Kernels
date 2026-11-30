@@ -2780,6 +2780,12 @@ struct pci_dev *pci_scan_single_device(struct pci_bus *bus, int devfn)
 {
 	struct pci_dev *dev;
 
+	/* Quarantine covers direct scans as well as ordinary bus rescans. */
+	if (bus->self && bus->self->lab_gpu_isolate) {
+		pci_lab_gpu_isolate(bus->self);
+		return NULL;
+	}
+
 	dev = pci_get_slot(bus, devfn);
 	if (dev) {
 		pci_dev_put(dev);
@@ -3087,6 +3093,11 @@ static unsigned int pci_scan_child_bus_extend(struct pci_bus *bus,
 	unsigned int start = bus->busn_res.start;
 	unsigned int devnr, cmax, max = start;
 	struct pci_dev *dev;
+
+	if (bus->self && bus->self->lab_gpu_isolate) {
+		pci_lab_gpu_isolate(bus->self);
+		return max;
+	}
 
 	dev_dbg(&bus->dev, "scanning bus\n");
 
@@ -3474,6 +3485,12 @@ unsigned int pci_rescan_bus_bridge_resize(struct pci_dev *bridge)
 	unsigned int max;
 	struct pci_bus *bus = bridge->subordinate;
 
+	/* An isolated empty branch must not trigger resource-release retries. */
+	if (bridge->lab_gpu_isolate) {
+		pci_lab_gpu_isolate(bridge);
+		return bus->busn_res.start;
+	}
+
 	max = pci_scan_child_bus(bus);
 
 	pci_assign_unassigned_bridge_resources(bridge);
@@ -3495,6 +3512,11 @@ unsigned int pci_rescan_bus_bridge_resize(struct pci_dev *bridge)
 unsigned int pci_rescan_bus(struct pci_bus *bus)
 {
 	unsigned int max;
+
+	if (bus->self && bus->self->lab_gpu_isolate) {
+		pci_lab_gpu_isolate(bus->self);
+		return bus->busn_res.start;
+	}
 
 	max = pci_scan_child_bus(bus);
 	pci_assign_unassigned_bus_resources(bus);

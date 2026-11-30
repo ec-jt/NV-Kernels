@@ -10,6 +10,11 @@ REPORT = runpy.run_path(str(Path(__file__).with_name("lab-boot-report.py")))
 
 
 class ReportTest(unittest.TestCase):
+    def test_reset_ubsan_is_a_kernel_fault(self):
+        report = REPORT["report"]("UBSAN: array-index-out-of-bounds in drivers/pci/iov.c:948:51\n"
+                                 "UBSAN: shift-out-of-bounds in include/linux/log2.h:57:13")
+        self.assertEqual(report["categories"]["kernel_fault"]["count"], 2)
+
     def test_incident(self):
         messages = [
             'Unknown kernel command line parameters "lab_nvme_gen3=1"',
@@ -41,6 +46,15 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(report["categories"]["gen3_policy"]["phases"], {"unknown": 1})
         self.assertEqual(report["categories"]["gen3_policy_failure"]["count"], 1)
         self.assertTrue(any("empty kernel log" in n for n in REPORT["report"]("")["notes"]))
+
+    def test_uplink_and_isolation_reports_are_distinct(self):
+        report = REPORT["report"]("pci 0000:c1:00.0: LAB|SWITCHTEC-GEN3 root=0000:c0:01.1 matched; retrained=1 rc=0\n"
+                                 "pci 0000:c1:00.0: LAB|SWITCHTEC-GEN3 root=0000:c0:01.1 cap set; runtime retrain deferred\n"
+                                 "pci 0000:c2:00.0: LAB|GPU-ISOLATE policy matched; disable rc=0")
+        self.assertEqual(report["categories"]["switchtec_gen3_policy"]["count"], 2)
+        self.assertEqual(report["categories"]["switchtec_gen3_policy_failure"]["count"], 1)
+        self.assertEqual(report["categories"]["gpu_isolation_policy"]["count"], 1)
+        self.assertNotIn("gpu_isolation_failure", report["categories"])
 
     def test_capabilities_not_errors(self):
         report = REPORT["report"]("pcieport: AER: enabled\npcieport: DPC: enabled with IRQ 44\n"

@@ -1,0 +1,13 @@
+[Unit]
+Description=One authorised source-specific GPU recovery attempt
+After=network.target lab-pcie-watch.service
+ConditionPathExists=/var/lib/lab-gpu-recover/control.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/lab-gpu-recover/controller.py tick
+UMask=0077
+TimeoutStartSec=20min
+TimeoutStopSec=15s
+KillMode=control-group
+Restart=no

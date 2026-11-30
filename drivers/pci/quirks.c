@@ -135,6 +135,114 @@ static bool pcie_lbms_seen(struct pci_dev *dev, u16 lnksta)
 	return lnksta & PCI_EXP_LNKSTA_LBMS;
 }
 
+/* Boot-selected quarantine; never infer a failing port from missing devices. */
+#define LAB_GPU_ISOLATE_MAX 16
+struct lab_gpu_isolate_address {
+	unsigned int domain, bus, slot, function;
+	bool matched;
+};
+
+static struct lab_gpu_isolate_address lab_gpu_isolate_ports[LAB_GPU_ISOLATE_MAX];
+static unsigned int lab_gpu_isolate_count;
+static bool lab_gpu_isolate_invalid;
+
+static int __init lab_gpu_isolate_setup(char *str)
+{
+	struct lab_gpu_isolate_address parsed[LAB_GPU_ISOLATE_MAX] = {};
+	unsigned int count = 0, i;
+	char *entry;
+
+	if (lab_gpu_isolate_invalid || lab_gpu_isolate_count || !str || !*str)
+		goto invalid;
+	while ((entry = strsep(&str, ","))) {
+		struct lab_gpu_isolate_address *a;
+
+		if (count == LAB_GPU_ISOLATE_MAX || strlen(entry) != 12 ||
+		    entry[4] != ':' || entry[7] != ':' || entry[10] != '.')
+			goto invalid;
+		for (i = 0; i < 12; i++)
+			if (i != 4 && i != 7 && i != 10 && hex_to_bin(entry[i]) < 0)
+				goto invalid;
+		a = &parsed[count];
+		if (sscanf(entry, "%4x:%2x:%2x.%1x", &a->domain, &a->bus,
+			   &a->slot, &a->function) != 4 || a->slot > 31 ||
+		    a->function > 7)
+			goto invalid;
+		for (i = 0; i < count; i++)
+			if (parsed[i].domain == a->domain && parsed[i].bus == a->bus &&
+			    parsed[i].slot == a->slot && parsed[i].function == a->function)
+				goto invalid;
+		count++;
+	}
+	memcpy(lab_gpu_isolate_ports, parsed, count * sizeof(parsed[0]));
+	lab_gpu_isolate_count = count;
+	pr_info("LAB|GPU-ISOLATE accepted %u port(s); matching pending\n", count);
+	return 1;
+invalid:
+	lab_gpu_isolate_count = 0;
+	lab_gpu_isolate_invalid = true;
+	pr_warn("LAB|GPU-ISOLATE invalid/repeated allowlist; isolation disabled\n");
+	return 1;
+}
+__setup("lab_gpu_isolate=", lab_gpu_isolate_setup);
+
+static void quirk_lab_gpu_isolate(struct pci_dev *dev)
+{
+	u32 link_cap;
+	u16 flags;
+	unsigned int i;
+	int ret;
+
+	if (!lab_gpu_isolate_count || lab_gpu_isolate_invalid ||
+	    !dmi_match(DMI_SYS_VENDOR, "GIGABYTE") ||
+	    !dmi_match(DMI_PRODUCT_NAME, "G292-Z20-00") ||
+	    !dmi_match(DMI_BOARD_NAME, "MZ22-G20-00") ||
+	    dev->vendor != 0x11f8 || dev->device != 0x4052 ||
+	    dev->class >> 8 != PCI_CLASS_BRIDGE_PCI ||
+	    !pci_is_pcie(dev) || pci_pcie_type(dev) != PCI_EXP_TYPE_DOWNSTREAM)
+		return;
+	for (i = 0; i < lab_gpu_isolate_count; i++) {
+		struct lab_gpu_isolate_address *a = &lab_gpu_isolate_ports[i];
+
+		if ((int)a->domain == pci_domain_nr(dev->bus) && a->bus == dev->bus->number &&
+		    a->slot == PCI_SLOT(dev->devfn) && a->function == PCI_FUNC(dev->devfn))
+			break;
+	}
+	if (i == lab_gpu_isolate_count)
+		return;
+	if (pcie_capability_read_word(dev, PCI_EXP_FLAGS, &flags) ||
+	    pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &link_cap) ||
+	    flags == 0xffff || link_cap == 0xffffffff ||
+	    (flags & PCI_EXP_FLAGS_VERS) < 2 || !(flags & PCI_EXP_FLAGS_SLOT) ||
+	    !(link_cap & PCI_EXP_LNKCAP_DLLLARC)) {
+		pci_warn(dev, "LAB|GPU-ISOLATE port capabilities invalid; policy refused\n");
+		return;
+	}
+	/* Keep enumeration blocked even if the hardware disable cannot be read back. */
+	dev->lab_gpu_isolate = 1;
+	lab_gpu_isolate_ports[i].matched = true;
+	ret = pci_lab_gpu_isolate(dev);
+	pci_info(dev, "LAB|GPU-ISOLATE policy matched; disable rc=%d\n", ret);
+}
+
+/* EARLY precedes automatic link repair, BAR probing and child enumeration. */
+DECLARE_PCI_FIXUP_EARLY(0x11f8, 0x4052, quirk_lab_gpu_isolate);
+
+static int __init lab_gpu_isolate_unmatched(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < lab_gpu_isolate_count; i++) {
+		const struct lab_gpu_isolate_address *a = &lab_gpu_isolate_ports[i];
+
+		if (!a->matched)
+			pr_warn("LAB|GPU-ISOLATE unmatched port %04x:%02x:%02x.%u\n",
+				a->domain, a->bus, a->slot, a->function);
+	}
+	return 0;
+}
+late_initcall(lab_gpu_isolate_unmatched);
+
 /* Independent from the software-hotplug opt-in; never enable ports globally. */
 #define LAB_GPU_GEN3_MAX 16
 struct lab_gpu_gen3_address {
@@ -193,7 +301,7 @@ static void quirk_lab_gpu_gen3(struct pci_dev *dev)
 	bool retrained = false;
 	int ret;
 
-	if (!lab_gpu_gen3_count || lab_gpu_gen3_invalid ||
+	if (dev->lab_gpu_isolate || !lab_gpu_gen3_count || lab_gpu_gen3_invalid ||
 	    !dmi_match(DMI_SYS_VENDOR, "GIGABYTE") ||
 	    !dmi_match(DMI_PRODUCT_NAME, "G292-Z20-00") ||
 	    !dmi_match(DMI_BOARD_NAME, "MZ22-G20-00") ||
@@ -261,6 +369,154 @@ static int __init lab_gpu_gen3_unmatched(void)
 }
 late_initcall(lab_gpu_gen3_unmatched);
 
+#define LAB_SWITCHTEC_GEN3_MAX 16
+struct lab_switchtec_gen3_address {
+	unsigned int domain, bus, slot, function;
+	bool matched;
+};
+static struct lab_switchtec_gen3_address lab_switchtec_gen3_ports[LAB_SWITCHTEC_GEN3_MAX];
+static unsigned int lab_switchtec_gen3_count;
+static bool lab_switchtec_gen3_invalid;
+
+static int __init lab_switchtec_gen3_setup(char *str)
+{
+	struct lab_switchtec_gen3_address parsed[LAB_SWITCHTEC_GEN3_MAX] = {};
+	unsigned int count = 0, i;
+	char *entry;
+
+	if (lab_switchtec_gen3_invalid || lab_switchtec_gen3_count || !str || !*str)
+		goto invalid;
+	while ((entry = strsep(&str, ","))) {
+		struct lab_switchtec_gen3_address *a;
+
+		if (count == LAB_SWITCHTEC_GEN3_MAX || strlen(entry) != 12 ||
+		    entry[4] != ':' || entry[7] != ':' || entry[10] != '.')
+			goto invalid;
+		for (i = 0; i < 12; i++)
+			if (i != 4 && i != 7 && i != 10 && hex_to_bin(entry[i]) < 0)
+				goto invalid;
+		a = &parsed[count];
+		if (sscanf(entry, "%4x:%2x:%2x.%1x", &a->domain, &a->bus,
+			   &a->slot, &a->function) != 4 || a->slot > 31 ||
+		    a->function > 7)
+			goto invalid;
+		for (i = 0; i < count; i++)
+			if (parsed[i].domain == a->domain && parsed[i].bus == a->bus &&
+			    parsed[i].slot == a->slot && parsed[i].function == a->function)
+				goto invalid;
+		count++;
+	}
+	memcpy(lab_switchtec_gen3_ports, parsed, count * sizeof(parsed[0]));
+	lab_switchtec_gen3_count = count;
+	pr_info("LAB|SWITCHTEC-GEN3 accepted %u port(s); matching pending\n", count);
+	return 1;
+invalid:
+	lab_switchtec_gen3_count = 0;
+	lab_switchtec_gen3_invalid = true;
+	pr_warn("LAB|SWITCHTEC-GEN3 invalid/repeated allowlist; policy disabled\n");
+	return 1;
+}
+__setup("lab_switchtec_gen3=", lab_switchtec_gen3_setup);
+
+/* Select the switch, but program the Root Port driving its shared uplink. */
+static void quirk_lab_switchtec_gen3(struct pci_dev *dev)
+{
+	struct pci_dev *root;
+	u32 link_cap;
+	u16 flags, status;
+	unsigned int i;
+	bool retrained = false;
+	int ret;
+
+	if (!lab_switchtec_gen3_count || lab_switchtec_gen3_invalid ||
+	    !dmi_match(DMI_SYS_VENDOR, "GIGABYTE") ||
+	    !dmi_match(DMI_PRODUCT_NAME, "G292-Z20-00") ||
+	    !dmi_match(DMI_BOARD_NAME, "MZ22-G20-00") ||
+	    dev->vendor != 0x11f8 || dev->device != 0x4052 ||
+	    dev->class >> 8 != PCI_CLASS_BRIDGE_PCI ||
+	    !pci_is_pcie(dev) || pci_pcie_type(dev) != PCI_EXP_TYPE_UPSTREAM)
+		return;
+	for (i = 0; i < lab_switchtec_gen3_count; i++) {
+		struct lab_switchtec_gen3_address *a = &lab_switchtec_gen3_ports[i];
+
+		if ((int)a->domain == pci_domain_nr(dev->bus) && a->bus == dev->bus->number &&
+		    a->slot == PCI_SLOT(dev->devfn) && a->function == PCI_FUNC(dev->devfn))
+			break;
+	}
+	if (i == lab_switchtec_gen3_count)
+		return;
+	root = pci_upstream_bridge(dev);
+	if (!root || root->vendor != PCI_VENDOR_ID_AMD ||
+	    root->class >> 8 != PCI_CLASS_BRIDGE_PCI ||
+	    !pci_is_pcie(root) || pci_pcie_type(root) != PCI_EXP_TYPE_ROOT_PORT) {
+		pci_warn(dev, "LAB|SWITCHTEC-GEN3 direct AMD Root Port required; policy refused\n");
+		return;
+	}
+	if (pcie_capability_read_word(dev, PCI_EXP_FLAGS, &flags) ||
+	    pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &link_cap) ||
+	    flags == 0xffff || link_cap == 0xffffffff ||
+	    (flags & PCI_EXP_FLAGS_VERS) < 2 ||
+	    (link_cap & PCI_EXP_LNKCAP_SLS) < PCI_EXP_LNKCAP_SLS_8_0GB ||
+	    pcie_capability_read_word(root, PCI_EXP_FLAGS, &flags) ||
+	    pcie_capability_read_dword(root, PCI_EXP_LNKCAP, &link_cap) ||
+	    flags == 0xffff || link_cap == 0xffffffff ||
+	    (flags & PCI_EXP_FLAGS_VERS) < 2 ||
+	    !(link_cap & PCI_EXP_LNKCAP_DLLLARC) ||
+	    (link_cap & PCI_EXP_LNKCAP_SLS) < PCI_EXP_LNKCAP_SLS_8_0GB) {
+		pci_warn(dev, "LAB|SWITCHTEC-GEN3 link capabilities invalid; policy refused\n");
+		return;
+	}
+	root->lab_gpu_gen3 = 1;
+	lab_switchtec_gen3_ports[i].matched = true;
+	ret = pci_lab_gpu_gen3_cap(root);
+	if (ret) {
+		pci_warn(dev, "LAB|SWITCHTEC-GEN3 root=%s cap failed rc=%d\n",
+			 pci_name(root), ret);
+		return;
+	}
+	if (pcie_capability_read_word(root, PCI_EXP_LNKSTA, &status) ||
+	    status == 0xffff) {
+		pci_warn(dev, "LAB|SWITCHTEC-GEN3 root link status unavailable\n");
+		return;
+	}
+	if ((status & PCI_EXP_LNKSTA_DLLLA) &&
+	    (status & PCI_EXP_LNKSTA_CLS) > PCI_EXP_LNKSTA_CLS_8_0GB) {
+		/* A later rescan must not disrupt already bound sibling functions. */
+		if (system_state >= SYSTEM_RUNNING) {
+			pci_warn(dev, "LAB|SWITCHTEC-GEN3 root=%s cap set; runtime retrain deferred\n",
+				 pci_name(root));
+			return;
+		}
+		/* Initial HEADER fixup precedes child enumeration and driver binding. */
+		retrained = true;
+		ret = pcie_retrain_link(root, false);
+		if (pcie_capability_read_word(root, PCI_EXP_LNKSTA, &status) ||
+		    status == 0xffff)
+			ret = -EIO;
+		if (!ret && (!(status & PCI_EXP_LNKSTA_DLLLA) ||
+			     (status & PCI_EXP_LNKSTA_CLS) > PCI_EXP_LNKSTA_CLS_8_0GB))
+			ret = -EIO;
+	}
+	pci_info(dev, "LAB|SWITCHTEC-GEN3 root=%s matched; retrained=%d rc=%d LnkSta=%#06x\n",
+		 pci_name(root), retrained, ret, status);
+}
+DECLARE_PCI_FIXUP_HEADER(0x11f8, 0x4052, quirk_lab_switchtec_gen3);
+
+static int __init lab_switchtec_gen3_unmatched(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < lab_switchtec_gen3_count; i++) {
+		const struct lab_switchtec_gen3_address *a = &lab_switchtec_gen3_ports[i];
+
+		if (!a->matched)
+			pr_warn("LAB|SWITCHTEC-GEN3 unmatched port %04x:%02x:%02x.%u\n",
+				a->domain, a->bus, a->slot, a->function);
+	}
+	return 0;
+}
+late_initcall(lab_switchtec_gen3_unmatched);
+
 /*
  * Retrain the link of a downstream PCIe port by hand if necessary.
  *
@@ -318,7 +574,7 @@ int pcie_failed_link_retrain(struct pci_dev *dev)
 	u16 lnksta, lnkctl2;
 	int ret = -ENOTTY;
 
-	if (!pci_is_pcie(dev) || !pcie_downstream_port(dev) ||
+	if (dev->lab_gpu_isolate || !pci_is_pcie(dev) || !pcie_downstream_port(dev) ||
 	    !pcie_cap_has_lnkctl2(dev) || !dev->link_active_reporting)
 		return ret;
 

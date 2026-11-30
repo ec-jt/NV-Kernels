@@ -3447,6 +3447,33 @@ Kernel parameters
 			entire policy. Does not enable software hotplug or
 			automatic GPU teardown. See SWITCHTEC-GEN3-RECOVERY.md.
 
+	lab_switchtec_gen3= [PCI] Experimental Switchtec shared uplink speed cap.
+			Format: dddd:bb:ss.f[,dddd:bb:ss.f...], maximum 16.
+			Select 11f8:4052 PCIe upstream bridge BDFs (not their
+			management functions, GPU-facing ports or GPU endpoints).
+			GIGABYTE G292-Z20-00/MZ22-G20-00 only. Requires a direct
+			AMD Root Port; caps that parent's Target Link Speed at
+			8.0 GT/s without raising an existing lower limit.
+			One initial-boot retrain if active above Gen3. Subsequent
+			rescans only reapply the cap; they never retrain here.
+			PCI restore, retrain and bandwidth-control paths retain
+			the ceiling. No effect on the switch's GPU-facing links;
+			all devices below the switch share the capped uplink.
+			Malformed, duplicate or repeated lists disable this option.
+			See SWITCHTEC-UPLINK-GEN3.md for scope and validation.
+
+	lab_gpu_isolate= [PCI] Experimental GPU-facing Switchtec quarantine.
+			Format: dddd:bb:ss.f[,dddd:bb:ss.f...], up to 16 ports.
+			Select verified GPU-facing downstream ports on GIGABYTE
+			G292-Z20-00 / MZ22-G20-00 with 11f8:4052 and PCIe slot/
+			link reporting. Disable the link before child enumeration;
+			keep children absent through covered restore/rescan/hotplug
+			paths. Takes precedence over lab_gpu_gen3 on the same port.
+			Invalid, duplicate or repeated options reject the entire
+			list. Verify matched-port logs and actual link state before
+			starting workloads. Does not cut power or repair hardware.
+			See SWITCHTEC-GPU-ISOLATION.md for reset limitations.
+
 	lapic		[X86-32,APIC,EARLY] Enable the local APIC even if BIOS
 			disabled it.
 

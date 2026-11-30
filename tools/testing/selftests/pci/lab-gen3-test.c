@@ -26,7 +26,7 @@ typedef uint16_t u16;
 struct pci_bus { unsigned int number, domain; };
 struct pci_dev {
     unsigned int vendor, device, class, devfn, type;
-    bool pcie, lab_gpu_gen3;
+    bool pcie, lab_gpu_gen3, lab_gpu_isolate;
     struct pci_bus *bus;
 };
 static const char *dmi[] = {"GIGABYTE", "G292-Z20-00", "MZ22-G20-00"};
@@ -105,6 +105,9 @@ int main(void)
     setup("0000:C2:01.0"); expect(good, true);
     assert(ctl == 0x803 && writes == 1 && retrains == 1);
     assert(lab_gpu_gen3_ports[0].matched);
+    bad = good; bad.lab_gpu_isolate = true;
+    writes = retrains = 0; expect(bad, false);
+    assert(!writes && !retrains); /* quarantine wins over a speed cap */
     bad = good; bad.vendor = 0xffff; expect(bad, false);
     bad = good; bad.device = 0x8532; expect(bad, false);
     bad = good; bad.class = 0x058000; expect(bad, false);

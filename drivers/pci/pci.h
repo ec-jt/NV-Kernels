@@ -1107,6 +1107,7 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 
 bool pcie_wait_for_link(struct pci_dev *pdev, bool active);
 int pci_lab_gpu_gen3_cap(struct pci_dev *dev);
+int pci_lab_gpu_isolate(struct pci_dev *dev);
 int pcie_retrain_link(struct pci_dev *pdev, bool use_lt);
 
 /* ASPM-related functionality we need even without CONFIG_PCIEASPM */

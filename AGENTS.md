@@ -1,15 +1,25 @@
 # NV-Kernels PCI lab maintenance guide
 
-Current release: 7.0.0-hotplug-gpu, based on experimental/rebar-switchtec-hotplug.
-See [HOTPLUG-GPU-RELEASE.md](HOTPLUG-GPU-RELEASE.md) for build inputs,
-hardware validation and retained limitations.
+Current release: `7.0.0-auto-recovery`, branch `auto-recovery`, based on
+`experimental/rebar-switchtec-hotplug`. See [AUTO-RECOVERY-RELEASE.md](AUTO-RECOVERY-RELEASE.md)
+for the completed build, hardware validation and remaining limitations.
+The shared-uplink option is documented in
+[SWITCHTEC-UPLINK-GEN3.md](SWITCHTEC-UPLINK-GEN3.md). Its validation status must
+be checked before rollout. The userspace one-attempt controller is separate
+from installing the kernel; see [its enrollment rules](tools/gpu-auto-recovery/README.md).
+Reinstallation and reboot must not reset a consumed automatic attempt.
+
+The earlier release is documented in [HOTPLUG-GPU-RELEASE.md](HOTPLUG-GPU-RELEASE.md).
 The opt-in Switchtec hotplug experiment is documented in
 [SWITCHTEC-HOTPLUG.md](SWITCHTEC-HOTPLUG.md). It must not be enabled globally
 or treated as permission for powered physical GPU replacement. Retain the
 released kernel as the default during candidate testing.
 The Gen3/empty-port recovery changes and boot reports are documented
 in [SWITCHTEC-GEN3-RECOVERY.md](SWITCHTEC-GEN3-RECOVERY.md).
-Use configs/config-7.0.0-hotplug-gpu for this release; see AER-TEST.md for the
+The boot-selected isolation candidate is documented in
+[SWITCHTEC-GPU-ISOLATION.md](SWITCHTEC-GPU-ISOLATION.md); check its validation
+status before using it. The released kernel remains the rollback.
+Use configs/config-7.0.0-auto-recovery for this release; see AER-TEST.md for the
 AER boot validation and remaining GPU root-port capability limitation.
 The optional upstream AER software injector is built as a module; it is not
 loaded by default. See AER-INJECTION-TEST.md for the corrected-event test.
@@ -84,7 +94,7 @@ additional storage controllers. NVMe is not matched.
 
 ## Configuration and boot parameters
 
-Use [`configs/config-7.0.0-hotplug-gpu`](configs/config-7.0.0-hotplug-gpu).
+Use [`configs/config-7.0.0-auto-recovery`](configs/config-7.0.0-auto-recovery).
 The earlier mixed-topology reference is
 [`configs/config-7.0.0-rebar-mixed-5070ti-5090`](configs/config-7.0.0-rebar-mixed-5070ti-5090).
 Preserve BTF, IOMMUFD, and the built-in AST driver. Check the generated release

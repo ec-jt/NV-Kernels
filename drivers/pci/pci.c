@@ -1665,7 +1665,7 @@ static void pci_restore_pcie_state(struct pci_dev *dev)
 {
 	int i = 0;
 	struct pci_cap_saved_state *save_state;
-	u16 *cap;
+	u16 *cap, link_ctl;
 
 	/*
 	 * Restore max latencies (in the LTR capability) before enabling
@@ -1687,7 +1687,10 @@ static void pci_restore_pcie_state(struct pci_dev *dev)
 
 	cap = (u16 *)&save_state->cap.data[0];
 	pcie_capability_write_word(dev, PCI_EXP_DEVCTL, cap[i++]);
-	pcie_capability_write_word(dev, PCI_EXP_LNKCTL, cap[i++]);
+	link_ctl = cap[i++];
+	if (dev->lab_gpu_isolate)
+		link_ctl = (link_ctl | PCI_EXP_LNKCTL_LD) & ~PCI_EXP_LNKCTL_RL;
+	pcie_capability_write_word(dev, PCI_EXP_LNKCTL, link_ctl);
 	pcie_capability_write_word(dev, PCI_EXP_SLTCTL, cap[i++]);
 	pcie_capability_write_word(dev, PCI_EXP_RTCTL, cap[i++]);
 	pcie_capability_write_word(dev, PCI_EXP_DEVCTL2, cap[i++]);
@@ -1831,6 +1834,8 @@ static void pci_restore_config_space(struct pci_dev *pdev)
 void pci_restore_state(struct pci_dev *dev)
 {
 	pci_restore_pcie_state(dev);
+	if (pci_lab_gpu_isolate(dev))
+		pci_warn(dev, "LAB|GPU-ISOLATE state restore could not verify isolation\n");
 	pci_restore_pasid_state(dev);
 	pci_restore_pri_state(dev);
 	pci_restore_ats_state(dev);
@@ -4549,6 +4554,30 @@ static int pcie_wait_for_link_status(struct pci_dev *pdev,
 	return -ETIMEDOUT;
 }
 
+/* Reassert quarantine without enabling, retraining or resetting the link. */
+int pci_lab_gpu_isolate(struct pci_dev *dev)
+{
+	u16 ctl, verify;
+
+	if (!dev->lab_gpu_isolate)
+		return 0;
+	if (pcie_capability_read_word(dev, PCI_EXP_LNKCTL, &ctl) || ctl == 0xffff)
+		goto failed;
+	if (!(ctl & PCI_EXP_LNKCTL_LD)) {
+		ctl = (ctl | PCI_EXP_LNKCTL_LD) & ~PCI_EXP_LNKCTL_RL;
+		if (pcie_capability_write_word(dev, PCI_EXP_LNKCTL, ctl))
+			goto failed;
+	}
+	if (pcie_capability_read_word(dev, PCI_EXP_LNKCTL, &verify) ||
+	    verify == 0xffff || !(verify & PCI_EXP_LNKCTL_LD))
+		goto failed;
+	return 0;
+failed:
+	pci_warn(dev, "LAB|GPU-ISOLATE disable verification failed; children remain blocked\n");
+	return -EIO;
+}
+EXPORT_SYMBOL_GPL(pci_lab_gpu_isolate);
+
 /* Reapply a boot-selected cap without initiating a reset or retrain. */
 int pci_lab_gpu_gen3_cap(struct pci_dev *dev)
 {
@@ -4598,6 +4627,9 @@ EXPORT_SYMBOL_GPL(pci_lab_gpu_gen3_cap);
 int pcie_retrain_link(struct pci_dev *pdev, bool use_lt)
 {
 	int rc;
+
+	if (pdev->lab_gpu_isolate)
+		return pci_lab_gpu_isolate(pdev) ?: -EPERM;
 
 	rc = pci_lab_gpu_gen3_cap(pdev);
 	if (rc)
@@ -4755,6 +4787,9 @@ int pci_bridge_wait_for_secondary_bus(struct pci_dev *dev, char *reset_type)
 	struct pci_dev *child __free(pci_dev_put) = NULL;
 	int delay;
 
+	if (dev->lab_gpu_isolate)
+		return pci_lab_gpu_isolate(dev);
+
 	if (pci_dev_is_disconnected(dev))
 		return 0;
 
@@ -4882,6 +4917,9 @@ void __weak pcibios_reset_secondary_bus(struct pci_dev *dev)
  */
 int pci_bridge_secondary_bus_reset(struct pci_dev *dev)
 {
+	if (dev->lab_gpu_isolate)
+		return pci_lab_gpu_isolate(dev) ?: -EPERM;
+
 	if (!dev->block_cfg_access)
 		pci_warn_once(dev, "unlocked secondary bus reset via: %pS\n",
 			      __builtin_return_address(0));

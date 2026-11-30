@@ -336,6 +336,9 @@ static int __pciehp_link_set(struct controller *ctrl, bool enable)
 {
 	struct pci_dev *pdev = ctrl_dev(ctrl);
 
+	if (enable && pdev->lab_gpu_isolate)
+		return pci_lab_gpu_isolate(pdev) ?: -EPERM;
+
 	pcie_capability_clear_and_set_word(pdev, PCI_EXP_LNKCTL,
 					   PCI_EXP_LNKCTL_LD,
 					   enable ? 0 : PCI_EXP_LNKCTL_LD);
@@ -536,6 +539,9 @@ int pciehp_power_on_slot(struct controller *ctrl)
 	struct pci_dev *pdev = ctrl_dev(ctrl);
 	u16 slot_status;
 	int retval;
+
+	if (pdev->lab_gpu_isolate)
+		return pci_lab_gpu_isolate(pdev) ?: -EPERM;
 
 	/* Clear power-fault bit from previous power failures */
 	pcie_capability_read_word(pdev, PCI_EXP_SLTSTA, &slot_status);

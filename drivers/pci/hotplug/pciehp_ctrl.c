@@ -91,6 +91,9 @@ static int board_added(struct controller *ctrl)
 	int retval = 0;
 	struct pci_bus *parent = ctrl->pcie->port->subordinate;
 
+	if (ctrl->pcie->port->lab_gpu_isolate)
+		return pci_lab_gpu_isolate(ctrl->pcie->port) ?: -EPERM;
+
 	if (POWER_CTRL(ctrl)) {
 		/* Power on slot */
 		retval = pciehp_power_on_slot(ctrl);
