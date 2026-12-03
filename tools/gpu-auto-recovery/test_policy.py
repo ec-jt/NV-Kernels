@@ -14,6 +14,12 @@ class PolicyTests(unittest.TestCase):
  def test_identity(self):self.i['identity']['host_uuid']='other';self.assertEqual(self.plan()['action'],'hold')
  def test_boot(self):self.h['boot']='new';self.assertEqual(self.plan()['action'],'hold')
  def test_stale_heartbeat(self):self.h['updated_at']=0;self.assertEqual(self.plan()['action'],'hold')
+ def test_historical_loss_is_only_accepted_at_validated_baseline(self):
+  self.e['journal_queue_drop_baseline']=50;self.h['journal_queue_drops']=50
+  self.assertNotEqual(self.plan().get('reason'),'Telemetry is stale or has lost journal events')
+  for count in [49,51]:
+   self.h['journal_queue_drops']=count
+   self.assertEqual(self.plan()['reason'],'Telemetry is stale or has lost journal events')
  def test_queue_loss(self):self.h['journal_queue_drops']=1;self.assertEqual(self.plan()['action'],'hold')
  def test_old_incident(self):self.i['captured_at']=99;self.assertEqual(self.plan()['action'],'ignore')
  def test_ambiguous_source(self):self.i['trigger'].append({'message':'DPC: containment ERR_FATAL received from 0000:c2:01.0'});self.assertEqual(self.plan()['action'],'hold')

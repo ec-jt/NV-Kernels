@@ -13,18 +13,29 @@ def command(args,timeout=40):
  if p.returncode:raise RuntimeError(p.stderr or p.stdout)
  return p.stdout.strip()
 def load(path):return json.loads(Path(path).read_text())
-def enrollment(new_attempt=False):
+def quarantine_valid(config,probe,boot_policy=False):
+ if (STATE/'QUARANTINE').exists():
+  expected=config.get('retained_quarantine_sha256')
+  assert expected and hashlib.sha256((STATE/'QUARANTINE').read_bytes()).hexdigest()==expected, 'Quarantine needs operator review'
+  q=load(STATE/'QUARANTINE');source=q['plan']['source_port'];uuid=q['plan']['quarantine_gpu_uuid']
+  assert any(x['port']==source and x['gpu_uuid']==uuid for x in config.get('isolated_connections',[])), 'Quarantine missing verified isolation'
+ probe.validate_isolations(boot_policy=boot_policy)
+def enrollment(new_attempt=False,after_boot=False):
  assert os.geteuid()==0
  assert CONFIG.stat().st_uid==0 and not CONFIG.stat().st_mode&0o022, 'Enrollment config must be root-owned and not writable by other users'
  config=load(CONFIG);host_uuid=read('/sys/class/dmi/id/product_uuid');expected=validate_config(config,host_uuid)
  previous=load(STATE/'control.json') if (STATE/'control.json').exists() else None
- prepare_allowed(previous,new_attempt)
- assert not (STATE/'HOLD').exists() and not (STATE/'QUARANTINE').exists()
+ if after_boot:
+  assert previous and previous.get("armed") and not previous.get("attempt_used"), "Boot validation cannot authorize or replenish recovery"
+  assert config.get("revalidate_after_boot") is True
+ else:prepare_allowed(previous,new_attempt)
+ assert not (STATE/'HOLD').exists()
+ assert not (STATE/'pending-boot-isolation.json').exists(),'Pending boot isolation requires operator survivor validation'
  assert not any(Path('/sys/module',m).exists() for m in ['nvidia_drm','nvidia_modeset'])
  assert shutil.disk_usage(STATE).free>1024**3
  inventory=load(WATCH/'inventory.json');heartbeat=load(WATCH/'status.json');boot=read('/proc/sys/kernel/random/boot_id')
- assert inventory['identity']['host_uuid']==host_uuid and heartbeat['boot']==boot and time.time()-heartbeat['updated_at']<120
- assert heartbeat['journal_queue_drops']==0
+ assert inventory['identity']['host_uuid']==host_uuid and inventory['identity']['boot'].replace('-','')==boot.replace('-','') and heartbeat['boot']==boot and time.time()-heartbeat['updated_at']<120
+ assert isinstance(heartbeat['journal_queue_drops'],int) and heartbeat['journal_queue_drops']>=0
  gpus={}
  for l in command(['nvidia-smi','--query-gpu=uuid,pci.bus_id,gpu_recovery_action,pcie.link.width.current','--format=csv,noheader,nounits']).splitlines():
   u,b,a,w=map(str.strip,l.split(','));assert a=='None';gpus[u]={'bdf':b[-12:].lower(),'width':int(w)}
@@ -42,9 +53,30 @@ def enrollment(new_attempt=False):
   p['eligible']=sum(g['root_port']==p['root_port'] for g in gpus.values())==2 and all(v['vendor'] in ('0x11f8','0x10de') for v in branch.values())
  assert any(p['eligible'] for p in ports.values()),'No complete GPU-only branch eligible'
  peer=Path(config['peer_check']);assert hashlib.sha256(peer.read_bytes()).hexdigest()==config['peer_sha256']
- e={'version':1,'host_uuid':host_uuid,'boot':boot,'armed_at':time.time(),'gpus':gpus,'ports':ports,'pci':snapshot,'peer_check':str(peer),'peer_sha256':hashlib.sha256(peer.read_bytes()).hexdigest(),'nvidia_fs':Path('/sys/module/nvidia_fs').exists(),'explicitly_enrolled':True}
+ e={'version':1,'journal_queue_drop_baseline':heartbeat['journal_queue_drops'],'host_uuid':host_uuid,'boot':boot,'armed_at':time.time(),'gpus':gpus,'ports':ports,'pci':snapshot,'peer_check':str(peer),'peer_sha256':hashlib.sha256(peer.read_bytes()).hexdigest(),'nvidia_fs':Path('/sys/module/nvidia_fs').exists(),'explicitly_enrolled':True,'native_job_adapters':config.get('native_job_adapters',[]),'native_units':config.get('native_units',[]),'recorder_units':config.get('recorder_units',[]),'module_admission_blocks':config.get('module_admission_blocks',[]),'isolated_connections':config.get('isolated_connections',[]),'retained_quarantine_sha256':config.get('retained_quarantine_sha256')}
+ if config.get('persist_failed_isolation'):
+  from boot_isolation import snapshot as boot_snapshot
+  e['boot_isolation']=boot_snapshot(config)
  probe=Executor(e,{'action':'preflight'});probe.resource_check({u:{**g,'action':'None'} for u,g in gpus.items()})
+ quarantine_valid(config,probe,boot_policy=after_boot)
  probe.preflight_workloads()
+ # Revalidation is non-disruptive: no reset, unbind, module reload or job stop.
+ if after_boot:
+  old=load(STATE/'enrollment.json')
+  for u,g in gpus.items():
+   assert g['width']>=old['gpus'][u]['width'],'Link width shrank after boot'
+   oldbars=[tuple(int(x,16) for x in l.split()) for l in old['pci'][old['gpus'][u]['bdf']]['resource'].splitlines()]
+   newbars=[tuple(int(x,16) for x in l.split()) for l in snapshot[g['bdf']]['resource'].splitlines()]
+   assert all(newbars[i][1]-newbars[i][0]>=oldbars[i][1]-oldbars[i][0] for i in (0,1)), 'GPU BAR capacity shrank after boot'
+ probe.start_kernel_log_window()
+ roundtrip=Path(__file__).with_name('roundtrip.py')
+ for u,g in gpus.items():command(['python3',str(roundtrip),g['bdf']],45)
+ assert probe.gpu()=={u:{'bdf':g['bdf'],'action':'None','width':g['width']} for u,g in gpus.items()}
+ probe.resource_check(gpus)
+ probe.check_kernel_log_window()
+ fresh=load(WATCH/'status.json')
+ assert fresh['boot']==boot and 0<=time.time()-fresh['updated_at']<120 and fresh['journal_queue_drops']==heartbeat['journal_queue_drops'], 'Telemetry changed or lost events during validation'
+ atomic(probe.w/'enrollment-telemetry.json',{'before':heartbeat,'after':fresh})
  cs=load(probe.w/'containers.private.json')
  if previous is not None:
   archive=STATE/'enrollment-history'/str(time.time_ns());archive.mkdir(parents=True,mode=0o700)
@@ -52,7 +84,8 @@ def enrollment(new_attempt=False):
    if (STATE/name).exists():shutil.copy2(STATE/name,archive/name)
  atomic(STATE/'enrollment.json',e)
  atomic(STATE/'enrollment-containers.private.json',cs)
- atomic(STATE/'control.json',{'state':'prepared','attempt_used':False,'armed':False,'enrolled_at':e['armed_at']})
+ budget=(previous or {}).get('budget_id') if after_boot else str(time.time_ns())
+ atomic(STATE/'control.json',{'state':'armed' if after_boot else 'prepared','attempt_used':False,'armed':after_boot,'enrolled_at':e['armed_at'],'budget_id':budget,'revalidated_after_boot':after_boot,'previous_boot':old['boot'] if after_boot else None})
  print(json.dumps({'state':'prepared','gpus':len(gpus),'containers':len(cs),'boot':boot}))
  return e
 
@@ -61,7 +94,8 @@ def perform(e,plan,canary=False):
  def consume_locked(worker):
   current=load(STATE/'control.json');assert not current['attempt_used']
   assert current.get('armed') or canary, 'Recovery was disarmed before acquiring the lock'
-  assert not (STATE/'HOLD').exists() and not (STATE/'QUARANTINE').exists()
+  assert not (STATE/'HOLD').exists()
+  quarantine_valid(e,worker)
   assert hashlib.sha256(Path(e['peer_check']).read_bytes()).hexdigest()==e['peer_sha256']
   control.update(current)
   control.update(attempt_used=True,armed=False,state='attempt_started',plan=plan,started=time.time(),attempt=str(worker.w));atomic(STATE/'control.json',control)
@@ -78,7 +112,21 @@ def tick():
  if not control.get('armed') or control.get('attempt_used'):return
  e=load(STATE/'enrollment.json')
  if read('/proc/sys/kernel/random/boot_id')!=e['boot']:
-  control.update(armed=False,state='rearm_required_after_boot');atomic(STATE/'control.json',control);return
+  if not load(CONFIG).get('revalidate_after_boot'):
+   control.update(armed=False,state='rearm_required_after_boot');atomic(STATE/'control.json',control);return
+  with open('/run/lock/danucore-gpu-maintenance.lock','a+') as lock:
+   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+   except BlockingIOError:return
+   control=load(STATE/'control.json')
+   if not control.get('armed') or control.get('attempt_used'):return
+   if time.time()-control.get('last_revalidation',0)<300:return
+   try:enrollment(after_boot=True)
+   except Exception as exc:
+    # Keep authorization and the unused budget, but no recovery may run until
+    # a complete new-boot validation succeeds. Persist failures for operators.
+    control.update(state='boot_revalidation_pending',last_revalidation=time.time(),revalidation_error=str(exc))
+    atomic(STATE/'control.json',control)
+   return
  path=WATCH/'latest-incident.json'
  if not path.exists():return
  latest=load(path)
@@ -95,7 +143,10 @@ def tick():
   if plan['reason'].startswith(trustworthy_fault_reasons):perform(e,plan)
   else:
    # Identity/staleness failures cannot authorise hardware or workload writes.
-   control.update(state='manual_review_required',armed=False,reason=plan['reason']);atomic(STATE/'control.json',control)
+   if plan['reason']=='Telemetry is stale or has lost journal events':
+    control.update(state='waiting_for_telemetry',reason=plan['reason'])
+   else:control.update(state='manual_review_required',armed=False,reason=plan['reason'])
+   atomic(STATE/'control.json',control)
 
 def main():
  os.umask(0o077);STATE.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -111,12 +162,17 @@ def main():
   control.update(armed=False,state='operator_disarmed');atomic(STATE/'control.json',control)
  elif args.action=='status':print(json.dumps(load(STATE/'control.json'),indent=2))
  elif args.action=='boot-gate':
+  if (STATE/'pending-boot-isolation.json').exists():
+   (STATE/'HOLD').write_text('Boot isolation is staged; validate survivors and review the consumed attempt before rearming.\n')
   if (STATE/'QUARANTINE').exists() and load(STATE/'QUARANTINE')['boot']!=read('/proc/sys/kernel/random/boot_id'):
-   (STATE/'HOLD').write_text('Quarantine requires topology and survivor validation after reboot.\n')
+   config=load(CONFIG)
+   try:quarantine_valid(config,Executor(config,{'action':'boot_validation'}),boot_policy=True)
+   except Exception:(STATE/'HOLD').write_text('Quarantine requires topology and survivor validation after reboot.\n')
  elif args.action=='arm':
   e=load(STATE/'enrollment.json');control=load(STATE/'control.json')
   assert control['state']=='prepared' and not control['attempt_used'] and read('/proc/sys/kernel/random/boot_id')==e['boot']
-  assert not (STATE/'HOLD').exists() and not (STATE/'QUARANTINE').exists()
+  assert not (STATE/'HOLD').exists()
+  quarantine_valid(e,Executor(e,{'action':'arm_validation'}))
   e['armed_at']=time.time();atomic(STATE/'enrollment.json',e);control.update(state='armed',armed=True);atomic(STATE/'control.json',control)
  elif args.action=='canary':
   e=load(STATE/'enrollment.json');assert args.gpu in e['gpus']

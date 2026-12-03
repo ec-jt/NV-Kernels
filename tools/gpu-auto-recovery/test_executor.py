@@ -6,7 +6,7 @@ import controller
 
 class ExecutionGuards(unittest.TestCase):
  def test_fault_during_reset_is_not_hidden_by_later_validation_start(self):
-  worker=Executor.__new__(Executor);worker.r={'validation_started':9999};worker.save=Mock()
+  worker=Executor.__new__(Executor);worker.r={'validation_started':9999,'commands':[{'rc':0,'err':''}]};worker.save=Mock()
   worker.run=Mock(side_effect=['old triggering fault\n-- cursor: s=abc;i=123\n','UBSAN: array-index-out-of-bounds during reset'])
   worker.start_kernel_log_window()
   with self.assertRaises(AssertionError):worker.check_kernel_log_window()
@@ -15,6 +15,14 @@ class ExecutionGuards(unittest.TestCase):
   worker=Executor.__new__(Executor);worker.r={};worker.save=Mock();worker.run=Mock(return_value='No journal cursor')
   with self.assertRaises(AssertionError):worker.start_kernel_log_window()
   self.assertNotIn('kernel_log_cursor',worker.r)
+ def test_empty_kernel_window_is_valid_but_journal_failure_is_not(self):
+  worker=Executor.__new__(Executor);worker.r={'kernel_log_cursor':'cursor','commands':[{'rc':1,'err':''}]}
+  worker.run=Mock(return_value='-- No entries --')
+  worker.check_kernel_log_window()
+  worker.r['commands'][-1]['err']='Failed to open journal'
+  with self.assertRaises(AssertionError):worker.check_kernel_log_window()
+  worker.r['commands'][-1]={'rc':1,'err':''};worker.run=Mock(return_value='')
+  with self.assertRaises(AssertionError):worker.check_kernel_log_window()
  def test_survivors_admitted_only_after_launchers_guarded(self):
   with tempfile.TemporaryDirectory() as d,patch('executor.STATE',Path(d)):
    state=Path(d);(state/'HOLD').write_text('held')

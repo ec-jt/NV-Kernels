@@ -14,7 +14,7 @@ def decide(enrollment, incident, heartbeat, now, attempt_used=False, maintenance
     boot=boot_id(enrollment.get('boot'))
     if boot_id(heartbeat.get('boot'))!=boot or boot_id(incident.get('identity',{}).get('boot'))!=boot:
         return result('hold','Boot changed; topology and quarantine must be revalidated')
-    if not 0<=now-heartbeat.get('updated_at',0)<=120 or heartbeat.get('journal_queue_drops',0):
+    if not 0<=now-heartbeat.get('updated_at',0)<=120 or heartbeat.get('journal_queue_drops',0)!=enrollment.get('journal_queue_drop_baseline',0):
         return result('hold','Telemetry is stale or has lost journal events')
     stamp=incident.get('captured_at',0)
     if stamp<enrollment.get('armed_at',0):return result('ignore','Incident predates arming')
