@@ -1,0 +1,307 @@
+"""Opt-in SISC recovery. Fence only a proven, inaccessible GPU pair.
+
+The enrolled tree is the authority for membership. An incident can select a
+tree, never supply a PCI write address. Only live_first permits a managed drain.
+"""
+import hashlib
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+
+from executor import BDF, ROOT, STATE, atomic, pci, read
+
+MARKER = STATE / 'switch-fence.json'
+FENCE = 'fenced-none'
+PCI_FIELDS = ('path', 'vendor', 'device', 'class')
+DPC = re.compile(r'pcieport (\S+): DPC: containment.*ERR_FATAL received from (\S+)')
+XID = re.compile(r'Xid \(PCI:([0-9a-fA-F:]+)\):\s*79\b')
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check_files(spec):
+    for section in ('pinned_files', 'sisc_dropins'):
+        for path, expected in spec.get(section, {}).items():
+            require(digest(path) == expected, 'Changed switch fence dependency: ' + path)
+
+
+def check_retained(spec, active, snapshot):
+    """Existing SISC boot fences are separate from link-disable isolations."""
+    retained = spec.get('retained', {})
+    check_files(spec)
+    if not retained:
+        return
+    require(len(retained) == 2 and len({x['uuid'] for x in retained.values()}) == 2,
+            'Expected one retained pair')
+    require(len({x['root'] for x in retained.values()}) == 1, 'Mixed retained roots')
+    for bdf, old in retained.items():
+        require(BDF.fullmatch(bdf) and old['uuid'] not in active and
+                old['root'] not in {g['root_port'] for g in active.values()},
+                'Retained branch overlaps live enrollment')
+        if bdf not in snapshot:
+            require(not (ROOT / bdf).exists(), 'Unstable retained address')
+            continue
+        p = snapshot[bdf]
+        require(all(p[k] == old[k] for k in PCI_FIELDS) and p['vendor'] == '0x10de'
+                and ('/' + old['root'] + '/') in p['path'] and p['driver'] is None
+                and read(ROOT / bdf / 'driver_override') == FENCE,
+                'Existing SISC fence missing or changed: ' + bdf)
+
+
+def branch(e, root):
+    """Derive the pair solely from one previously verified GPU-only switch."""
+    pair = {u: g for u, g in e['gpus'].items() if g['root_port'] == root}
+    require(len(pair) == 2 and len(e['gpus']) >= 4, 'No complete pair or no survivors')
+    devices = {g['bdf'] for g in pair.values()}
+    ports = {g['port'] for g in pair.values()}
+    require(len(ports) == len(devices) == 2, 'Duplicate port or GPU')
+    paths = set()
+    for u, g in pair.items():
+        p = e['ports'][g['port']]
+        require(p['eligible'] and p['gpu_uuid'] == u and p['root_port'] == root
+                and p['baseline_link_width'] > 0, 'Unverified pair')
+        paths.add((p['upstream'], p['management']))
+    require(len(paths) == 1, 'Different switches')
+    up, mgmt = paths.pop()
+    required = {up, mgmt} | ports | devices
+    require(len(required) == 6 and all(BDF.fullmatch(b) for b in required | {root}),
+            'Invalid switch topology')
+    rows = {b: d for b, d in e['pci'].items() if '/' + root + '/' in d['path']}
+    allowed = required | {b[:-1] + '1' for b in devices}
+    require(required <= set(rows) <= allowed, 'Non-GPU device in branch')
+    for b in ports | {up, mgmt}:
+        p = rows[b]
+        require(p['vendor'] == '0x11f8' and p['device'] == '0x4052' and
+                p['class'] == ('0x058000' if b == mgmt else '0x060400') and
+                Path(p['path']).parent.name == (up if b in ports else root),
+                'Switch path mismatch')
+    for g in pair.values():
+        b = g['bdf']
+        row = rows[b]
+        require(row['vendor'] == '0x10de' and row['class'] in ('0x030000', '0x030200')
+                and row['path'] == rows[g['port']]['path'] + '/' + b,
+                'GPU path mismatch')
+    for b in set(rows) - required:
+        require(rows[b]['vendor'] == '0x10de' and rows[b]['class'] == '0x040300',
+                'Unexpected secondary device')
+    action = 'recover_switch' if e['switch_fence'].get('live_first') is True else 'fence_switch'
+    return dict(action=action, root_port=root, upstream=up, management=mgmt,
+                ports=sorted(ports), quarantine_gpu_bdfs=sorted(devices),
+                quarantine_gpu_uuids=sorted(pair), expected_survivors=sorted(set(e['gpus']) - set(pair)),
+                attempt_limit=1, allow_automatic_reboot=False)
+
+
+def select(e, incident, now):
+    """Called after policy's host, boot, heartbeat, budget and age checks."""
+    def skip(reason):
+        return dict(action='ignore', reason=reason)
+
+    snap = incident.get('gpu_after', {})
+    if incident.get('manual') or snap.get('rc') != 0 or snap.get('truncated'):
+        return skip('No reliable automatic GPU snapshot')
+    visible = snap.get('gpus', {})
+    lost = set(e['gpus']) - set(visible)
+    if len(lost) != 2 or set(visible) - set(e['gpus']):
+        return skip('No exact two-GPU loss')
+    if any(g.get('bdf') != e['gpus'][u]['bdf'] for u, g in visible.items()):
+        return skip('Survivor identity changed')
+    roots = {e['gpus'][u]['root_port'] for u in lost}
+    if len(roots) != 1:
+        return skip('Loss spans different roots')
+    try:
+        plan = branch(e, roots.pop())
+    except (KeyError, ValueError) as exc:
+        return skip(str(exc))
+    if set(plan['quarantine_gpu_uuids']) != lost:
+        return skip('Loss does not match enrolled pair')
+    stamp = incident['captured_at']
+    up, mgmt = plan['upstream'], plan['management']
+    targets = set(plan['quarantine_gpu_bdfs'])
+    root = plan['root_port']
+    lost_paths = set()
+    vanished = set()
+    sources = set()
+    xids = set()
+    for v in incident.get('trigger', []) + incident.get('recent_events', []):
+        if str(v.get('boot', '')).replace('-', '') != e['boot'].replace('-', ''):
+            continue
+        ts = int(v['realtime_us']) / 1e6 if v.get('realtime_us') else v.get('time', 0)
+        # The hardware sampler can lag the kernel message by a full 15 s cycle.
+        if not max(e['armed_at'], stamp - 45, now - 180) <= ts <= min(now, stamp + 5):
+            continue
+        if v.get('kind') == 'kernel':
+            msg = v.get('message', '')
+            if 'DPC: containment' in msg:
+                m = DPC.search(msg)
+                if not m or m[1].lower() != root:
+                    return skip('Unrelated or ambiguous containment')
+                sources.add(m[2].lower())
+            for b in XID.findall(msg):
+                xids.add(b.lower() + '.0')
+        elif v.get('kind') == 'device_disappeared':
+            vanished.add(v['bdf'])
+        elif (v.get('kind') == 'bridge_bus_numbers_changed'
+              and v.get('after') in ([0, 0, 0], [255, 255, 255])):
+            lost_paths.add(v['bdf'])
+    topology_lost = (up in lost_paths and set(plan['ports']) <= lost_paths | vanished)
+    disappeared = {up, mgmt} | targets | set(plan['ports'])
+    if sources - ({up, mgmt, root} | set(plan['ports'])) or xids - targets:
+        return skip('Conflicting fault source')
+    if vanished - {b for b, row in e['pci'].items() if '/' + root + '/' in row['path']}:
+        return skip('Another PCI path disappeared')
+    status = incident.get('switch_status_after', {}).get(mgmt, {}).get('status', {})
+    mailbox_lost = status.get('rc') == 1 and 'Input/output error' in status.get('err', '')
+    if not (disappeared <= vanished or
+            (sources and (topology_lost or (mailbox_lost and xids == targets))) or
+            (topology_lost and mailbox_lost)):
+        return skip('No corroborated switch loss')
+    return plan
+
+
+def check_tree(e, plan, snapshot):
+    root = plan['root_port']
+    require(branch(e, root) == plan, 'Plan differs from verified enrollment')
+    require(root in snapshot, 'Root port missing')
+    for b, row in snapshot.items():
+        if (b == root or '/' + root + '/' in row['path'] or
+                '/' + root + '/' in e['pci'].get(b, {}).get('path', '')):
+            require(b in e['pci'] and all(row[k] == e['pci'][b][k] for k in PCI_FIELDS),
+                    'Changed PCI identity or branch contents: ' + b)
+    for b in plan['quarantine_gpu_bdfs']:
+        if b in snapshot:
+            require(snapshot[b]['driver'] in (None, 'nvidia')
+                    and read(ROOT / b / 'driver_override') in ('', '(null)', FENCE),
+                    'Unexpected target binding: ' + b)
+
+
+def unreachable(bdf):
+    path = ROOT / bdf
+    if not path.exists():
+        return True
+    # An ordinary read error, short read or transient timeout is not proof.
+    with (path / 'config').open('rb') as f:
+        data = f.read(32)
+    return len(data) == 32 and data[:4] == b'\xff' * 4
+
+
+def confirm(worker, plan):
+    worker.identity()
+    e = worker.e
+    snapshot = pci()
+    check_retained(e['switch_fence'], e['gpus'], snapshot)
+    check_tree(e, plan, snapshot)
+    gpus = worker.gpu()
+    require(set(gpus) == set(plan['expected_survivors']) and
+            all(g['bdf'] == e['gpus'][u]['bdf'] for u, g in gpus.items()),
+            'Live UUIDs differ from incident')
+    require(all(unreachable(b) for b in plan['ports'] + plan['quarantine_gpu_bdfs']),
+            'Both ports and both endpoints must remain inaccessible')
+    return gpus
+
+
+def apply_pair(e, plan, boot=False):
+    """Write both overrides before unbinding either inaccessible endpoint."""
+    for phase in ('pin', 'unbind', 'verify'):
+        snapshot = pci()
+        check_tree(e, plan, snapshot)
+        for b in plan['quarantine_gpu_bdfs']:
+            p = ROOT / b
+            if b not in snapshot:
+                require(not p.exists(), 'Endpoint reappeared mid-fence')
+                continue
+            require(str(p.resolve()) == e['pci'][b]['path'], 'Endpoint path changed')
+            if not boot:
+                require(unreachable(b), 'Endpoint recovered mid-fence')
+            if phase == 'pin':
+                (p / 'driver_override').write_text(FENCE + '\n')
+                continue
+            require(read(p / 'driver_override') == FENCE, 'Fence did not stick')
+            if phase == 'unbind' and (p / 'driver').exists():
+                require((p / 'driver').resolve().name == 'nvidia', 'Driver changed')
+                (p / 'driver' / 'unbind').write_text(b + '\n')
+            if phase == 'verify':
+                require(not (p / 'driver').exists(), 'Endpoint still bound')
+
+
+def check_registration(e, config):
+    require(digest(config) == e['switch_fence']['config_sha256'], 'Host settings changed')
+    check_files(e['switch_fence'])
+    for item in e['native_units']:
+        for key in ('fragment', 'executable'):
+            require(digest(item[key]) == item[key + '_sha256'], 'Native service changed since enrollment')
+
+
+def boot_gate(enrollment):
+    if not MARKER.exists():
+        return
+    m = json.loads(MARKER.read_text())
+    require(m['host_uuid'] == read('/sys/class/dmi/id/product_uuid') and
+            m['enrollment_sha256'] == digest(enrollment), 'Switch fence identity changed')
+    e = json.loads(enrollment.read_text())
+    require(m['host_uuid'] == e['host_uuid'] and e['boot'] == m['boot'], 'Wrong enrollment')
+    require(m['boot'] != read('/proc/sys/kernel/random/boot_id'),
+            'Boot fence cannot be replayed during the fault boot')
+    # This gate is ordered before Docker. A manual invocation on a live
+    # machine must never evict an active device.
+    for unit in ('docker.service', 'sisc-node.service'):
+        state = subprocess.check_output(['systemctl', 'show', '-p', 'ActiveState',
+                                         '--value', unit], text=True, timeout=8).strip()
+        require(state in ('inactive', 'failed'), 'Workloads already started')
+    check_files(e['switch_fence'])
+    apply_pair(e, m['plan'], boot=True)
+
+
+def persist_pair(worker, enrollment, *, drained=False):
+    e, plan = worker.e, worker.plan
+    require(not MARKER.exists(), 'Existing switch fence needs review')
+    require(json.loads(enrollment.read_text()) == e, 'Enrollment changed')
+    # A partial rescan may have brought back only one endpoint. Pin it too,
+    # but only while the driver is down, or during the pre-workload boot gate.
+    atomic(MARKER, dict(host_uuid=e['host_uuid'], boot=e['boot'], plan=plan,
+                        enrollment_sha256=digest(enrollment), attempt=str(worker.w)))
+    worker.phase('fencing_switch')
+    apply_pair(e, plan, boot=drained)
+    worker.r['fenced'] = True
+
+
+def execute(worker, recheck, consume, enrollment):
+    """The caller holds the maintenance lock throughout, including consumption."""
+    e, plan = worker.e, worker.plan
+    worker.identity()
+    require(not MARKER.exists(), 'Existing switch fence needs review')
+    require(not (STATE / 'pending-boot-isolation.json').exists(), 'Pending boot isolation')
+    confirm(worker, plan)
+    time.sleep(2)
+    confirm(worker, plan)
+    recheck()
+    if plan['action'] == 'recover_switch':
+        from live_switch import recover
+        return recover(worker, recheck, consume, enrollment)
+    consume(worker)
+    persist_pair(worker, enrollment)
+    worker.phase('validating_switch_survivors')
+    worker.start_kernel_log_window()
+    live = confirm(worker, plan)
+    worker.r['survivors'] = live
+    require(all(g['action'] == 'None' and g['width'] >= e['gpus'][u]['width']
+                for u, g in live.items()), 'Survivors require driver recovery or link review')
+    worker.resource_check(live)
+    worker.r['cuda_tests'] = []
+    test = Path(__file__).with_name('roundtrip.py')
+    for gpu in live.values():
+        result = json.loads(worker.run(['python3', str(test), gpu['bdf']], 45))
+        require(result['passed'] and result['bdf'] == gpu['bdf'], 'CUDA validation failed')
+        worker.r['cuda_tests'].append(result)
+    require(confirm(worker, plan) == live, 'Unstable survivors')
+    worker.check_kernel_log_window()
+    worker.r['passed'] = True
+    worker.phase('switch_fenced_validated')

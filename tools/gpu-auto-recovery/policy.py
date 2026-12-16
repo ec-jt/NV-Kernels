@@ -19,6 +19,9 @@ def decide(enrollment, incident, heartbeat, now, attempt_used=False, maintenance
     stamp=incident.get('captured_at',0)
     if stamp<enrollment.get('armed_at',0):return result('ignore','Incident predates arming')
     if not 0<=now-stamp<=180:return result('ignore','Incident is outside the fresh recovery window')
+    if enrollment.get('switch_fence'):
+        from switch_fence import select
+        return select(enrollment, incident, now)
     events=incident.get('trigger',[])+incident.get('recent_events',[])
     events=[e for e in events if not e.get('boot') or boot_id(e['boot'])==boot]
     # Restrict historical context to this incident; an old source must not

@@ -42,7 +42,9 @@ class Executor:
   entry={'time':time.time(),'args':list(map(str,args)),'state':'started'};self.r['commands'].append(entry);self.save()
   try:
    p=subprocess.run(['timeout','-k','3',str(timeout),*map(str,args)],capture_output=True,text=True,timeout=timeout+6)
-   entry.update(state='finished',rc=p.returncode,out=p.stdout,err=p.stderr);self.save()
+   # Docker metadata is already captured in the private workload snapshot.
+   output='' if list(args[:2])==['docker','inspect'] else p.stdout
+   entry.update(state='finished',rc=p.returncode,out=output,err=p.stderr);self.save()
    if check and p.returncode:raise RuntimeError(json.dumps(entry))
    return p.stdout.strip()
   except subprocess.TimeoutExpired:
@@ -183,10 +185,11 @@ class Executor:
     if re.search(r'^\s*install\s+nvidia(?:_uvm|_fs)?\s',path.read_text(),re.M):
      assert str(path) in approved, 'Existing NVIDIA module admission block requires manual recovery'
   return cs
- def capture_and_drain(self):
-  self.preflight_workloads()
+ def capture_and_drain(self,before_drain=None):
+  containers=self.preflight_workloads()
   self.r['services']=self.services();self.r['pci_before']=pci();self.r['aer_before']=aer();self.save()
   self.run(['journalctl','-k','-b','--no-pager','-n','3000'],40)
+  if before_drain:before_drain(containers)
   self.r['drain_started']=True
   if getattr(self,'native_jobs',None):self.native_jobs.hold()
   self.phase('draining');(STATE/'HOLD').write_text('One recovery attempt in progress; do not auto-rearm.\n')
@@ -194,17 +197,27 @@ class Executor:
    if s['LoadState']=='loaded' and not s['UnitFileState'].startswith('masked'):self.guard(u,STATE/'HOLD')
   self.run(['systemctl','daemon-reload'])
   for u,s in sorted(self.r['services'].items(),key=lambda x:0 if x[0].endswith(('.timer','.path')) else 1):
-   if u not in ('docker.service','docker.socket') and s['ActiveState'] in ('active','activating'):self.run(['systemctl','stop',u],65)
-  for c in self.r['containers']:
-   if c['id'] not in self.r.get('cpu_kept',[]) and c['policy']['Name']!='no':self.run(['docker','update','--restart=no',c['id']],25)
-  for c in sorted(self.r['containers'],key=lambda c:0 if 'decider' in c['name'] else 1):
-   if c['running'] and c['id'] not in self.r.get('cpu_kept',[]):self.run(['docker','stop','--time','60',c['id']],90)
+   if u not in ('docker.service','docker.socket') and s['ActiveState'] in ('active','activating'):self.run(['systemctl','stop',u],135 if u=='sisc-node.service' else 65)
+  if before_drain:
+   # SISC may already have removed its own workers while stopping.
+   current=set(self.run(['docker','ps','-q','--no-trunc']).splitlines())
+   assert current<={c['id'] for c in self.r['containers'] if c['running']}, 'New containers during drain'
+   managed=sorted(current-set(self.r['cpu_kept']))
+   if managed:self.run(['docker','stop','--time','60',*managed],90)
+  else:self.stop_containers()
   if self.r.get('docker_running',True):assert set(self.run(['docker','ps','-q','--no-trunc']).splitlines())==set(self.r.get('cpu_kept',[]))
   self.stop_native_children()
   if getattr(self,'native_jobs',None):
    self.native_jobs.inspect_all()
    for line in self.run(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader'],30).splitlines():self.native_jobs.match(int(line.split(',')[0]))
    self.native_jobs.drain()
+  self.ensure_devices_idle()
+ def stop_containers(self):
+  for c in self.r['containers']:
+   if c['id'] not in self.r.get('cpu_kept',[]) and c['policy']['Name']!='no':self.run(['docker','update','--restart=no',c['id']],25)
+  for c in sorted(self.r['containers'],key=lambda c:0 if 'decider' in c['name'] else 1):
+   if c['running'] and c['id'] not in self.r.get('cpu_kept',[]):self.run(['docker','stop','--time','60',c['id']],90)
+ def ensure_devices_idle(self):
   devices=[str(p) for p in Path('/dev').glob('nvidia*') if p.is_char_device()]+[str(p) for p in Path('/dev').glob('switchtec*')]
   if getattr(self,'native_jobs',None):
    readers=self.run(['fuser',*devices],20,False)
@@ -214,7 +227,9 @@ class Executor:
  def stop_native_children(self):
   for unit,group in self.r.get('native_units',{}).items():
    if not group:continue
-   assert group.startswith('/system.slice/') and '..' not in group
+   managed=(self.e.get('switch_fence',{}).get('live_first') is True and
+            unit=='sisc-node.service' and group=='/sisc.slice/sisc-node.service')
+   assert managed or (group.startswith('/system.slice/') and '..' not in group)
    path=Path('/sys/fs/cgroup')/group.lstrip('/')
    for file in path.rglob('cgroup.procs'):
     for value in file.read_text().split():
@@ -230,8 +245,8 @@ class Executor:
    deadline=time.monotonic()+60
    while any(f.read_text().strip() for f in path.rglob('cgroup.procs')):
     assert time.monotonic()<deadline,'Native service workers did not stop';time.sleep(1)
- def isolate(self):
-  self.identity();self.start_kernel_log_window();self.phase('driver_teardown')
+ def unload_driver(self):
+  self.identity();self.phase('driver_teardown')
   assert not any(Path('/sys/module',m).exists() for m in ['nvidia_drm','nvidia_modeset'])
   block=Path('/run/modprobe.d/98-lab-gpu-recover.conf');assert not block.exists();block.parent.mkdir(parents=True,exist_ok=True)
   block.write_text('install nvidia /bin/false\ninstall nvidia_uvm /bin/false\ninstall nvidia_fs /bin/false\n')
@@ -239,6 +254,10 @@ class Executor:
   for m in ['nvidia_fs','nvidia_uvm','nvidia']:
    if Path('/sys/module',m).exists():self.run(['modprobe','-r',m],60)
   assert not any(Path('/sys/module',m).exists() for m in ['nvidia','nvidia_uvm','nvidia_fs'])
+  return block
+ def isolate(self):
+  self.start_kernel_log_window()
+  block=self.unload_driver()
   plan=self.plan;root=ROOT/plan['root_port'];usp=ROOT/plan['upstream'];mgmt=ROOT/plan['management'];port=ROOT/plan['source_port']
   assert read(root/'vendor')==self.e['pci'][root.name]['vendor'] and self.config_valid(root.name)
   actual={p.name for p in ROOT.iterdir() if root.resolve() in p.resolve().parents}
@@ -283,26 +302,39 @@ class Executor:
   assert not [p for p in ROOT.iterdir() if port.resolve() in p.resolve().parents]
   assert self.reg(port.name,'10')&0x10
   atomic(STATE/'QUARANTINE',{'host_uuid':self.e['host_uuid'],'boot':self.e['boot'],'plan':plan,'attempt':str(self.w),'runtime_only':True,'reboot_requires_revalidation':True})
+  self.load_driver(block)
+ def load_driver(self,block):
+  self.identity()
+  assert str(block)==self.r['module_block']
   block.unlink()
   approved=self.approved_module_blocks()
   for m in ['nvidia','nvidia_uvm']+(['nvidia_fs'] if self.e.get('nvidia_fs') else []):
    bypass=any(re.search(r'^\s*install\s+'+re.escape(m)+r'\s',Path(p).read_text(),re.M) for p in approved)
    self.run(['modprobe']+(['--ignore-install'] if bypass else [])+[m],90)
   self.run(['udevadm','settle','--timeout=30'],35)
- def validate(self,roundtrip):
+ def validate(self,roundtrip,expected=None):
   self.phase('validating_survivors');g=self.gpu()
-  assert set(g)==set(self.plan['expected_survivors']) and all(x['action']=='None' for x in g.values()),g
+  assert set(g)==set(self.plan['expected_survivors'] if expected is None else expected) and all(x['action']=='None' for x in g.values()),g
   assert all(x['bdf']==self.e['gpus'][u]['bdf'] and x['width']>=self.e['gpus'][u]['width'] for u,x in g.items())
   self.resource_check(g);before=aer();self.r['validation_started']=time.time();self.r['cuda_tests']=[];self.save()
-  for u,x in g.items():self.r['cuda_tests'].append(json.loads(self.run(['python3','-c',roundtrip,x['bdf']],35)))
+  for u,x in g.items():
+   result=json.loads(self.run(['python3','-c',roundtrip,x['bdf']],35))
+   assert result['passed'] is True and result['bdf']==x['bdf']
+   self.r['cuda_tests'].append(result)
   self.r['peer_tests']=[]
   byroot={}
   for u,x in g.items():byroot.setdefault(self.e['gpus'][u]['root_port'],[]).append(x['bdf'])
   for pair in byroot.values():
    if len(pair)==2:
     out=self.run([self.e['peer_check'],*pair],65);assert out.count('PASS 64MiB peer copy')==2;self.r['peer_tests'].append(pair)
-  for p in Path('/sys/class/switchtec').glob('*'):self.run(['switchtec','info','/dev/'+p.name],20)
-  assert len(list(Path('/sys/class/switchtec').glob('*')))==4
+  devices=list(Path('/sys/class/switchtec').glob('*'))
+  if expected is None:assert len(devices)==4
+  else:
+   # A retained or failed switch can have a present but dead mailbox.
+   wanted={self.e['ports'][self.e['gpus'][u]['port']]['management'] for u in g}
+   devices=[p for p in devices if (p/'device').resolve().name in wanted]
+   assert {(p/'device').resolve().name for p in devices}==wanted and len(devices)==len(wanted)
+  for p in devices:self.run(['switchtec','info','/dev/'+p.name],20)
   time.sleep(30);assert self.gpu()==g
   after=aer();changes={k:{'before':v,'after':after.get(k)} for k,v in before.items() if after.get(k)!=v}
   assert not {k:v for k,v in changes.items() if 'nonfatal' in k or 'fatal' in k},changes

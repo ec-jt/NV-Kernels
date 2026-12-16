@@ -12,7 +12,81 @@ forwarding, CUDA transfers, and workload ownership. Only complete, previously
 validated two-GPU branches containing GPU/switch devices are eligible for
 branch recovery. Incomplete branches remain visible in the report.
 
-## Recovery and the attempt budget
+## Whole-switch recovery for SISC
+
+Set `"switch_fence": {"enabled": true, "live_first": true}` in the
+root-owned host configuration to opt into one live recovery attempt.
+Install `live_switch.py` and `switch_fence.py` with the controller, policy,
+executor and their existing dependencies. Verify that Docker requires
+the boot gate. Keep the reviewed SISC service and executable hashes in
+`native_units`, its systemd drop-in paths and SHA-256 digests in
+`switch_fence.sisc_dropins`, and the PCIe recorders in `recorder_units`.
+The host must permit a managed GPU pause. This mode never changes GRUB,
+stages a boot isolation, or reboots.
+
+Enroll the active UUIDs. Each active branch must have two known NVIDIA
+GPUs under distinct ports on one Switchtec, its management function,
+and no unrelated devices. An existing SISC boot fence can be recorded
+in `switch_fence.retained` as two BDF keys with the prior `uuid`, `root`,
+`path`, `vendor`, `device` and `class` values. Pin the reviewed fence
+service and script in `switch_fence.pinned_files` by absolute path and
+SHA-256. Retained devices must be absent or unbound with driver override
+`fenced-none`. The controller excludes that root from recovery.
+
+The recorder must report exactly both members of one enrolled branch
+missing on the current boot. The controller correlates the fatal source,
+bridge routing loss, management I/O failure, Xids or subtree disappearance.
+Xids alone, a failed inventory query, corrected errors, narrow links,
+single-device loss and mixed-root loss cannot select a pair. Evidence
+must postdate arming and fit a 45-second correlation window within the
+180-second incident limit. The controller checks surviving UUIDs and
+PCI addresses and confirms both ports and endpoints remain absent or
+return all-ones device IDs twice under the maintenance lock.
+
+1. Recheck telemetry, topology, service ownership and workload bindings.
+   Require SISC-managed GPU containers with one explicit UUID, SISC labels,
+   no Docker restart policy and no auto-remove. Consume the one attempt
+   immediately before draining. Pause the managed GPU services and jobs,
+   keep Docker and CPU containers running and verify device users are gone.
+2. Block automatic NVIDIA loading, unload the driver, remove only the
+   selected switch subtree, and issue one subordinate reset. Rescan only
+   the enrolled secondary bus on a live link. Verify paths, PCI identities
+   and unchanged allocations outside the branch.
+3. If the full set returns, reload NVIDIA and validate all enrolled GPUs.
+   A dead link, missing branch, incomplete pair, or a driver inventory
+   missing only target GPUs leads to fencing both physical positions.
+   Persist `switch-fence.json`, pin any present endpoints to `fenced-none`
+   with the driver down and reload NVIDIA. No second PCI reset is allowed.
+4. Check exact GPU identities, recovery actions, widths, BARs, CUDA
+   transfers, peer copies, active switch mailboxes, AER and kernel logs.
+   Only then release the hold and restart SISC. SISC recreates its jobs.
+   Check the previously active surviving UUIDs for running containers
+   and the return of their vLLM workers. Never replay old container IDs.
+
+`switch_recovered_validated` means the full enrolled set returned.
+`switch_fenced_validated` means the reduced set passed. Eight active GPUs
+can continue on six. A six-GPU enrollment with one retained pair would
+have four left after a second switch loss. After a drain, an unsafe reset,
+unexpected PCI change or validation failure leaves `switch_recovery_held`
+for operator review. A failure after admission is recorded separately as
+`switch_restore_review_required`. Review the attempt directory, workload
+guards, module block and any fence before authorizing another attempt.
+One budget covers both the recovery and its fallback.
+
+The boot gate checks host, enrollment digest and PCI paths before
+reapplying the saved physical fence ahead of Docker. A replacement in
+that position remains fenced pending review. An absent device has no
+sysfs override to write. The controller does not monitor later hot
+insertion or support powered replacement.
+
+With `enabled` alone, the controller only pins and unbinds the proven
+inaccessible pair, then checks survivors without interrupting jobs or
+resetting hardware. A driver requesting recovery can leave that mode in
+`switch_fenced_review_required`. A refusal before drain or a partial
+fence requires inspection of `switch_fence_refused` and the saved marker.
+Hosts without `switch_fence` retain the single-connection policy below.
+
+## Single-connection recovery and the attempt budget
 
 Fresh DPC containment or Xid 79 evidence must identify exactly one enrolled
 GPU-facing fatal-source port. A collateral Xid alone cannot select the faulty

@@ -54,12 +54,24 @@ def enrollment(new_attempt=False,after_boot=False):
  assert any(p['eligible'] for p in ports.values()),'No complete GPU-only branch eligible'
  peer=Path(config['peer_check']);assert hashlib.sha256(peer.read_bytes()).hexdigest()==config['peer_sha256']
  e={'version':1,'journal_queue_drop_baseline':heartbeat['journal_queue_drops'],'host_uuid':host_uuid,'boot':boot,'armed_at':time.time(),'gpus':gpus,'ports':ports,'pci':snapshot,'peer_check':str(peer),'peer_sha256':hashlib.sha256(peer.read_bytes()).hexdigest(),'nvidia_fs':Path('/sys/module/nvidia_fs').exists(),'explicitly_enrolled':True,'native_job_adapters':config.get('native_job_adapters',[]),'native_units':config.get('native_units',[]),'recorder_units':config.get('recorder_units',[]),'module_admission_blocks':config.get('module_admission_blocks',[]),'isolated_connections':config.get('isolated_connections',[]),'retained_quarantine_sha256':config.get('retained_quarantine_sha256')}
+ if config.get('switch_fence'):
+  import switch_fence as sf
+  assert config['switch_fence'].get('enabled') is True, 'Invalid switch fence mode'
+  assert isinstance(config['switch_fence'].get('live_first',False),bool), 'Invalid live recovery mode'
+  assert not (STATE/'QUARANTINE').exists(), 'Review previous GPU quarantine first'
+  assert not sf.MARKER.exists(), 'Review the persistent switch fence before changing enrollment'
+  e['switch_fence']={**config['switch_fence'],'config_sha256':sf.digest(CONFIG)}
+  sf.check_retained(e['switch_fence'],gpus,snapshot)
+  for root in {g['root_port'] for g in gpus.values()}:sf.branch(e,root)
  if config.get('persist_failed_isolation'):
   from boot_isolation import snapshot as boot_snapshot
   e['boot_isolation']=boot_snapshot(config)
  probe=Executor(e,{'action':'preflight'});probe.resource_check({u:{**g,'action':'None'} for u,g in gpus.items()})
  quarantine_valid(config,probe,boot_policy=after_boot)
- probe.preflight_workloads()
+ containers=probe.preflight_workloads()
+ if e.get('switch_fence',{}).get('live_first'):
+  from live_switch import preflight
+  preflight(probe,containers,probe.services())
  # Revalidation is non-disruptive: no reset, unbind, module reload or job stop.
  if after_boot:
   old=load(STATE/'enrollment.json')
@@ -107,6 +119,44 @@ def perform(e,plan,canary=False):
  control.update(state='partial_recovery_validated' if result['passed'] else result['phase'],finished=time.time());atomic(STATE/'control.json',control)
  print(json.dumps({k:v for k,v in control.items() if k!='plan'}),flush=True)
 
+def perform_switch(e,plan,incident):
+ import switch_fence as sf
+ with open('/run/lock/danucore-gpu-maintenance.lock','a+') as lock:
+  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+  except BlockingIOError:return
+  current=load(STATE/'control.json')
+  if not current.get('armed') or current.get('attempt_used') or load(STATE/'enrollment.json')!=e:return
+  worker=Executor(e,plan)
+  def recheck():
+   assert load(STATE/'control.json')==current and load(STATE/'enrollment.json')==e
+   assert not (STATE/'HOLD').exists() and not (STATE/'pending-boot-isolation.json').exists()
+   assert not sf.MARKER.exists() and not (STATE/'QUARANTINE').exists()
+   worker.identity()
+   quarantine_valid(e,worker)
+   sf.check_registration(e,CONFIG)
+   assert load(WATCH/'latest-incident.json')['captured_at']==incident['captured_at']
+   assert decide(e,incident,load(WATCH/'status.json'),time.time())==plan
+  def consume(w):
+   current.update(attempt_used=True,armed=False,state='attempt_started',plan=plan,
+                  started=time.time(),attempt=str(w.w))
+   atomic(STATE/'control.json',current)
+  try:
+   recheck()
+   sf.execute(worker,recheck,consume,STATE/'enrollment.json')
+   assert worker.r['passed']
+   state='switch_recovered_validated' if worker.r.get('live_recovered') else 'switch_fenced_validated'
+   current.update(state=state,finished=time.time())
+  except Exception as exc:
+   worker.r['error']=str(exc)[:500]
+   if worker.r.get('drain_started'):
+    state='switch_restore_review_required' if worker.r.get('survivor_admission_opened') else 'switch_recovery_held'
+   else:state='switch_fenced_review_required' if worker.r.get('fenced') else 'switch_fence_refused'
+   worker.phase(state)
+   current.update(armed=False,state=state,reason=worker.r['error'],attempt=str(worker.w))
+  worker.r['finished']=time.time();worker.save()
+  atomic(STATE/'control.json',current)
+  print(json.dumps({k:v for k,v in current.items() if k!='plan'}),flush=True)
+
 def tick():
  control=load(STATE/'control.json')
  if not control.get('armed') or control.get('attempt_used'):return
@@ -137,6 +187,10 @@ def tick():
  # The executor acquires the maintenance lock before consuming its one attempt.
  plan=decide(e,incident,heartbeat,time.time())
  atomic(STATE/'latest-plan.json',plan)
+ if e.get('switch_fence'):
+  if plan['action'] in ('recover_switch','fence_switch'):perform_switch(e,plan,incident)
+  elif plan['action']=='hold':print('Switch fencing blocked: '+plan['reason'],flush=True)
+  return
  if plan['action']=='isolate_recover':perform(e,plan)
  elif plan['action']=='hold':
   trustworthy_fault_reasons=('No single explicit fatal source','Fatal source is not an enrolled GPU-facing port','Branch was not validated','GPU-to-port mapping is inconsistent','Expected one independently identified')
@@ -162,6 +216,9 @@ def main():
   control.update(armed=False,state='operator_disarmed');atomic(STATE/'control.json',control)
  elif args.action=='status':print(json.dumps(load(STATE/'control.json'),indent=2))
  elif args.action=='boot-gate':
+  if (STATE/'switch-fence.json').exists():
+   from switch_fence import boot_gate
+   boot_gate(STATE/'enrollment.json')
   if (STATE/'pending-boot-isolation.json').exists():
    (STATE/'HOLD').write_text('Boot isolation is staged; validate survivors and review the consumed attempt before rearming.\n')
   if (STATE/'QUARANTINE').exists() and load(STATE/'QUARANTINE')['boot']!=read('/proc/sys/kernel/random/boot_id'):
@@ -173,9 +230,19 @@ def main():
   assert control['state']=='prepared' and not control['attempt_used'] and read('/proc/sys/kernel/random/boot_id')==e['boot']
   assert not (STATE/'HOLD').exists()
   quarantine_valid(e,Executor(e,{'action':'arm_validation'}))
+  if e.get('switch_fence'):
+   import switch_fence as sf
+   assert not sf.MARKER.exists() and not (STATE/'pending-boot-isolation.json').exists()
+   sf.check_registration(e,CONFIG)
+   sf.check_retained(e['switch_fence'],e['gpus'],pci())
+   assert time.time()-control['enrolled_at']<300, 'Prepare again with fresh enrollment'
+   heartbeat=load(WATCH/'status.json')
+   assert heartbeat['boot']==e['boot'] and 0<=time.time()-heartbeat['updated_at']<120
+   assert heartbeat['journal_queue_drops']==e['journal_queue_drop_baseline']
   e['armed_at']=time.time();atomic(STATE/'enrollment.json',e);control.update(state='armed',armed=True);atomic(STATE/'control.json',control)
  elif args.action=='canary':
   e=load(STATE/'enrollment.json');assert args.gpu in e['gpus']
+  assert not e.get('switch_fence'), 'No destructive canary for switch-fence mode'
   assert not command(['docker','ps','-q']), 'Canary requires no running containers'
   assert not command(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader']), 'Canary requires no GPU jobs'
   port=e['gpus'][args.gpu]['port'];now=time.time()

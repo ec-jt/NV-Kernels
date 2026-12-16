@@ -1,0 +1,282 @@
+"""One live Switchtec rebuild under the controller's maintenance lock.
+
+Only the enrolled SISC supervisor may recreate GPU jobs. An incomplete
+branch is fenceable. Unknown ownership, identity changes and unrelated
+failures are not evidence against either endpoint.
+"""
+import json
+import time
+from pathlib import Path
+
+import switch_fence as sf
+from executor import Executor, ROOT, STATE, pci, read
+from switch_fence import require
+
+SISC = 'sisc-node.service'
+DOCKER = ('docker.service', 'docker.socket')
+GROUPS = ('/system.slice/' + SISC, '/sisc.slice/' + SISC)
+
+
+def managed_devices(containers, allowed):
+    used = set()
+    for c in containers:
+        devices = Executor.binding(c)
+        if devices == []:
+            require('decider' not in c['Name'], 'Unmanaged launcher')
+            continue
+        labels = c['Config'].get('Labels') or {}
+        require(devices and len(devices) == 1 and devices[0] in allowed
+                and labels.get('sisc') and str(labels.get('sisc.card', '')).isdigit()
+                and c['HostConfig']['RestartPolicy']['Name'] == 'no'
+                and not c['HostConfig'].get('AutoRemove'), 'Unmanaged GPU job')
+        if c['State']['Running']:
+            used.update(devices)
+    return used
+
+
+def vllm_workers(w):
+    rows = w.run(['nvidia-smi', '--query-compute-apps=gpu_uuid,process_name',
+                  '--format=csv,noheader'], 30)
+    return {row.partition(',')[0].strip() for row in rows.splitlines()
+            if row.partition(',')[2].strip().startswith('VLLM::Worker')}
+
+
+def preflight(w, containers, services):
+    e = w.e
+    require([u['unit'] for u in e['native_units']] == [SISC] and not e.get('native_job_adapters')
+            and w.r['native_units'].get(SISC) in GROUPS, 'Expected one managed SISC unit')
+    require(all(services.get(name, {}).get('ActiveState') == 'active'
+                for name in (SISC, 'docker.service', 'lab-pcie-watch.service')), 'Inactive supervisor')
+    for name, s in services.items():
+        require(s['ActiveState'] in ('active', 'inactive', 'failed'), 'Unstable service: ' + name)
+        if s['ActiveState'] == 'active':
+            require(name in DOCKER + (SISC,) or name in e['recorder_units'] or
+                    name.startswith(('nvidia', 'dcgm', 'snap.dcgm')), 'Unexpected launcher: ' + name)
+        require(not (Path('/etc/systemd/system') / (name + '.d') /
+                     '98-lab-gpu-recover.conf').exists(), 'Existing workload guard')
+    unit = e['native_units'][0]
+    props = dict(line.split('=', 1) for line in w.run(
+        ['systemctl', 'show', SISC, '-p', 'MainPID', '-p', 'DropInPaths']).splitlines())
+    exe = Path('/proc') / str(int(props['MainPID'])) / 'exe'
+    require(exe.resolve() == Path(unit['executable']).resolve() and
+            sf.digest(exe) == unit['executable_sha256'], 'Running SISC executable changed')
+    pins = e['switch_fence'].get('sisc_dropins', {})
+    require(set(props['DropInPaths'].split()) == set(pins) and
+            all(sf.digest(p) == v for p, v in pins.items()), 'SISC overrides changed')
+    require(sf.digest(e['peer_check']) == e['peer_sha256'], 'Peer checker changed')
+    require(not any(Path('/sys/module', m).exists() for m in ('nvidia_drm', 'nvidia_modeset')),
+            'Display driver present')
+    for root in {g['root_port'] for g in e['gpus'].values()}:
+        require((ROOT / root / 'reset_subordinate').is_file(), 'No subordinate reset')
+    w.r['managed_before'] = sorted(managed_devices(containers, e['gpus']))
+    w.r['vllm_before'] = sorted(vllm_workers(w))
+    w.save()
+
+
+def checked_tree(w, *, unloaded=False):
+    """Only previously enrolled descendants of this one root may change."""
+    w.identity()
+    e, p = w.e, w.plan
+    root = p['root_port']
+    now = pci()
+    sf.check_retained(e['switch_fence'], e['gpus'], now)
+    sf.check_tree(e, p, now)
+    require(w.config_valid(root) and now[root]['class'] == '0x060400' and
+            now[root]['resource'] and now[root]['resource'] == e['pci'][root]['resource'],
+            'Invalid root or changed allocation')
+    allowed = {b for b, row in e['pci'].items() if '/' + root + '/' in row['path']}
+    before = w.r['pci_before']
+    require(set(before) - allowed == set(now) - allowed, 'Outside-branch PCI population changed')
+    for b in set(now) - allowed:
+        require(all(now[b][k] == before[b][k] for k in sf.PCI_FIELDS + ('resource',)),
+                'Outside-branch allocation changed: ' + b)
+    for b in allowed & set(now):
+        row = now[b]
+        if row['vendor'] == '0x10de':
+            require(row['driver'] is None or (not unloaded and row['driver'] == 'nvidia'),
+                    'Unexpected target driver: ' + b)
+        else:
+            require(row['driver'] in (None, 'switchtec' if b == p['management'] else 'pcieport'),
+                    'Unexpected bridge driver: ' + b)
+    if unloaded:
+        require(not Path('/sys/module/nvidia').exists(), 'NVIDIA loaded during rebuild')
+    return allowed & set(now)
+
+
+def rebuild(w):
+    """Return False only for a down link or a demonstrably incomplete branch."""
+    p = w.plan
+    root = ROOT / p['root_port']
+    bus = int(p['upstream'][5:7], 16)
+    require(bus and p['upstream'][:4] == root.name[:4], 'Invalid secondary bus')
+    require(not w.r.get('branch_reset_count'), 'Reset already attempted')
+    w.phase('rebuilding_switch')
+    checked_tree(w, unloaded=True)
+    require(all(sf.unreachable(b) for b in p['ports'] + p['quarantine_gpu_bdfs']),
+            'Switch started responding during drain')
+    w.r['hardware_recovery_started'] = True
+    w.save()
+    for b in (p['upstream'], p['management']):
+        if b in checked_tree(w, unloaded=True):
+            w.write(ROOT / b / 'remove')
+    require(not checked_tree(w, unloaded=True), 'Unexpected remaining devices')
+    w.r['branch_reset_count'] = 1
+    w.save()
+    try:
+        w.write(root / 'reset_subordinate')
+    except RuntimeError:
+        # A synchronous device I/O failure can leave an empty, dead root.
+        # Never infer this from a timeout or an arbitrary command error.
+        last = w.r['commands'][-1]
+        if last.get('rc') != 1 or '[Errno 5]' not in last.get('err', ''):
+            raise
+        w.r['reset_io_error'] = True
+    time.sleep(3)
+    present = checked_tree(w, unloaded=True)
+    width = read(root / 'current_link_width')
+    if width == '0':
+        require(not present, 'Contradictory link and device state')
+        return False
+    require(width in ('1', '2', '4', '8', '12', '16', '32'), 'Unknown root link width')
+    with (root / 'config').open('rb') as f:
+        config = f.read(64)
+    require(len(config) == 64 and config[0x19] == bus, 'Secondary bus changed')
+    if not present:
+        w.write(Path('/sys/class/pci_bus') / p['upstream'][:7] / 'rescan')
+    w.run(['udevadm', 'settle', '--timeout=30'], 35)
+    present = checked_tree(w, unloaded=True)
+    required = [p['upstream']] + p['ports'] + p['quarantine_gpu_bdfs']
+    if any(b not in present or sf.unreachable(b) for b in required):
+        return False
+    require(all(w.config_valid(b) for b in required + [p['management']]),
+            'Ambiguous config after rescan')
+    w.resource_check(w.e['gpus'])
+    return True
+
+
+def recover_hardware(w, enrollment):
+    w.start_kernel_log_window()
+    checked_tree(w)
+    block = w.unload_driver()
+    complete = rebuild(w)
+    if complete:
+        w.load_driver(block)
+        visible = w.gpu()
+        require(set(w.plan['expected_survivors']) <= set(visible) <= set(w.e['gpus'])
+                and all(x['bdf'] == w.e['gpus'][u]['bdf'] for u, x in visible.items()),
+                'Unexpected GPU after reload')
+        # A successful PCI enumeration does not guarantee NVIDIA found both.
+        if set(visible) != set(w.e['gpus']):
+            w.ensure_devices_idle()
+            block = w.unload_driver()
+            complete = False
+    if not complete:
+        checked_tree(w, unloaded=True)
+        sf.persist_pair(w, enrollment, drained=True)
+        w.load_driver(block)
+    expected = sorted(w.e['gpus']) if complete else w.plan['expected_survivors']
+    w.r['expected_after_recovery'] = expected
+    checked_tree(w)
+    require(sf.digest(w.e['peer_check']) == w.e['peer_sha256'], 'Peer checker changed')
+    w.validate(Path(__file__).with_name('roundtrip.py').read_text(), expected=expected)
+    present = checked_tree(w)
+    if not complete:
+        require(all(read(ROOT / b / 'driver_override') == sf.FENCE and
+                    not (ROOT / b / 'driver').exists()
+                    for b in present & set(w.plan['quarantine_gpu_bdfs'])), 'Fence lost')
+    w.r['live_recovered'] = complete
+    w.save()
+
+
+def recorders(w):
+    return [u for u, s in w.r['services'].items()
+            if u in w.e['recorder_units'] and s['ActiveState'] == 'active']
+
+
+def restore(w):
+    """SISC owns its no-restart containers and recreates them by GPU UUID."""
+    r = w.r
+    w.identity()
+    expected = set(r['expected_after_recovery'])
+    require(expected == (set(w.e['gpus']) if r['live_recovered']
+                         else set(w.plan['expected_survivors'])), 'Unexpected admission set')
+    require(set(r['survivors']) == expected and w.gpu() == r['survivors'],
+            'Unvalidated survivor set')
+    require(set(w.run(['docker', 'ps', '-q', '--no-trunc']).splitlines()) == set(r['cpu_kept']),
+            'Unexpected workload before admission')
+    w.phase('restoring_switch_workloads')
+    # Keep HOLD effective through validation. The marker is exclusively ours.
+    hold = STATE / 'HOLD'
+    require(read(hold) == 'One recovery attempt in progress; do not auto-rearm.', 'Hold changed')
+    for u in r['guards']:
+        guard = r['guards'][u]
+        require(Path(guard['path']).read_text() == guard['text'], 'Workload guard changed')
+    w.check_kernel_log_window()
+    hold.unlink()
+    r['survivor_admission_opened'] = True
+    w.save()
+    for u in r['guards']:
+        w.release(u)
+    w.run(['systemctl', 'daemon-reload'])
+    active = [u for u, s in r['services'].items() if s['ActiveState'] == 'active'
+              and u not in DOCKER + (SISC,)]
+    for u in ('nvidia-persistenced.service', 'nvidia-cdi-refresh.service'):
+        if u in active or (u == 'nvidia-cdi-refresh.service' and u in r['services']):
+            w.run(['systemctl', 'start', u], 90)
+            if u in active:
+                active.remove(u)
+    for u in active + [SISC]:
+        w.run(['systemctl', 'start', u], 120)
+    # Never start stale container IDs alongside the supervisor. Require the
+    # previously busy surviving GPUs to have running, UUID-bound jobs again.
+    wanted = expected & set(r['managed_before'])
+    busy = expected & set(r['vllm_before'])
+    started = time.monotonic()
+    while True:
+        require(w.gpu() == r['survivors'], 'GPU changed after admission')
+        require(w.run(['systemctl', 'is-active', SISC]) == 'active', 'SISC inactive')
+        ids = set(w.run(['docker', 'ps', '-q', '--no-trunc']).splitlines())
+        require(set(r['cpu_kept']) <= ids, 'CPU workload lost')
+        jobs = sorted(ids - set(r['cpu_kept']))
+        containers = json.loads(w.run(['docker', 'inspect', *jobs], 30)) if jobs else []
+        require({c['Id'] for c in containers} == set(jobs), 'Incomplete job inventory')
+        running = managed_devices(containers, expected)
+        ready = all(c['State'].get('Health', {}).get('Status') in (None, 'healthy')
+                    for c in containers)
+        elapsed = time.monotonic() - started
+        workers = vllm_workers(w)
+        if elapsed >= 30 and ready and wanted <= running and busy <= workers <= expected:
+            r['managed_after'] = sorted(running)
+            r['vllm_after'] = sorted(workers)
+            break
+        require(elapsed < 420, 'SISC jobs have not returned')
+        time.sleep(10)
+    w.check_kernel_log_window()
+
+
+def recover(w, recheck, consume, enrollment):
+    def authorize(containers):
+        preflight(w, containers, w.r['services'])
+        sf.confirm(w, w.plan)
+        checked_tree(w)
+        recheck()
+        consume(w)
+
+    try:
+        w.capture_and_drain(before_drain=authorize)
+        recover_hardware(w, enrollment)
+        restore(w)
+    except Exception:
+        # A partially restored supervisor needs review. Never kill validated
+        # jobs merely because another worker is slow to come back.
+        if w.r.get('drain_started'):
+            for unit in recorders(w):
+                try:
+                    w.release(unit)
+                    w.run(['systemctl', 'daemon-reload'])
+                    w.run(['systemctl', 'start', unit], 60)
+                except Exception as exc:
+                    w.r.setdefault('recorder_errors', {})[unit] = str(exc)[:300]
+        raise
+    w.r['passed'] = True
+    w.phase('switch_recovered_validated' if w.r['live_recovered'] else 'switch_fenced_validated')
