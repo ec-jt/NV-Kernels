@@ -24,7 +24,7 @@ the boot gate. Keep the reviewed SISC service and executable hashes in
 The host must permit a managed GPU pause. This mode never changes GRUB,
 stages a boot isolation, or reboots.
 
-Enroll the active UUIDs. Each active branch must have two known NVIDIA
+Enroll the active UUIDs. Each reset-eligible branch must have two known NVIDIA
 GPUs under distinct ports on one Switchtec, its management function,
 and no unrelated devices. An existing SISC boot fence can be recorded
 in `switch_fence.retained` as two BDF keys with the prior `uuid`, `root`,
@@ -32,6 +32,22 @@ in `switch_fence.retained` as two BDF keys with the prior `uuid`, `root`,
 service and script in `switch_fence.pinned_files` by absolute path and
 SHA-256. Retained devices must be absent or unbound with driver override
 `fenced-none`. The controller excludes that root from recovery.
+
+A single active GPU on an otherwise complete switch can serve alongside
+a verified empty, link-disabled sibling in `isolated_connections`. Pin the
+disabled port's `port`, `path` and original `gpu_uuid`. That branch is
+ineligible for reset or pair selection. The survivor must still pass all
+checks, including after recovery of another switch. Runtime link disable
+expires on reboot. Boot revalidation requires the enrolled topology and
+the matching kernel isolation policy before another attempt can run.
+
+For a temporary return from a retained pair, leave the six-UUID baseline
+and both entries in `retained` intact. After manual validation, set
+`switch_fence.runtime_sibling` with the current `boot` ID, the returning
+`gpu_uuid` and the partner's `isolation` record. The controller derives
+the seven-GPU set for that boot only. It does not bind devices or change
+the external boot fence. On the next boot it validates the original six
+and both fences before using any unspent authorization.
 
 The recorder must report exactly both members of one enrolled branch
 missing on the current boot. The controller correlates the fatal source,
@@ -62,6 +78,9 @@ return all-ones device IDs twice under the maintenance lock.
    Only then release the hold and restart SISC. SISC recreates its jobs.
    Check the previously active surviving UUIDs for running containers
    and the return of their vLLM workers. Never replay old container IDs.
+   Serial model startup can take several minutes per GPU. Observe startup
+   for up to 30 minutes, returning as soon as the checks pass. Install the
+   matching 45-minute recovery service timeout with the updated controller.
 
 `switch_recovered_validated` means the full enrolled set returned.
 `switch_fenced_validated` means the reduced set passed. Eight active GPUs

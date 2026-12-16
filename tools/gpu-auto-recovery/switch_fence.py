@@ -57,6 +57,42 @@ def check_retained(spec, active, snapshot):
                 'Existing SISC fence missing or changed: ' + bdf)
 
 
+def validate_branches(e):
+    """A GPU beside a verified isolated port may serve, never select a reset."""
+    for root in {g['root_port'] for g in e['gpus'].values()}:
+        group = [(u, g) for u, g in e['gpus'].items() if g['root_port'] == root]
+        if len(group) != 1:
+            branch(e, root)
+            continue
+        u, g = group[0]
+        p = e['ports'][g['port']]
+        up, mgmt = p['upstream'], p['management']
+        rows = {b: row for b, row in e['pci'].items() if '/' + root + '/' in row['path']}
+        # Executor.validate_isolations independently checks link disable and
+        # absence of children at enrollment, arm and before an attempt.
+        isolated = [item for item in e.get('isolated_connections', [])
+                    if item['port'] in rows and item['path'] == rows[item['port']]['path']]
+        require(len(isolated) == 1 and not p['eligible'] and p['gpu_uuid'] == u
+                and p['root_port'] == root and isolated[0]['gpu_uuid'] not in e['gpus'],
+                'Single active GPU requires verified sibling isolation')
+        offline = isolated[0]['port']
+        required = {g['port'], offline, up, mgmt, g['bdf']}
+        audio = g['bdf'][:-1] + '1'
+        require(len(required) == 5 and required <= set(rows) <= required | {audio},
+                'Unexpected device on partially isolated switch')
+        for b in (g['port'], offline, up, mgmt):
+            row = rows[b]
+            require(row['vendor'] == '0x11f8' and row['device'] == '0x4052'
+                    and row['class'] == ('0x058000' if b == mgmt else '0x060400')
+                    and Path(row['path']).parent.name == (root if b in (up, mgmt) else up),
+                    'Unexpected isolated switch path')
+        for b in {audio, g['bdf']} & set(rows):
+            row = rows[b]
+            require(row['vendor'] == '0x10de' and Path(row['path']).parent.name == g['port']
+                    and row['class'] in (('0x040300',) if b == audio else ('0x030000', '0x030200')),
+                    'Unexpected endpoint beside isolation')
+
+
 def branch(e, root):
     """Derive the pair solely from one previously verified GPU-only switch."""
     pair = {u: g for u, g in e['gpus'].items() if g['root_port'] == root}

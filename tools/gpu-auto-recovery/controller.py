@@ -3,7 +3,7 @@
 import argparse,fcntl,hashlib,json,os,shutil,subprocess,time
 from pathlib import Path
 from policy import decide
-from enrollment_config import validate_config,prepare_allowed,metadata_complete
+from enrollment_config import validate_config,prepare_allowed,metadata_complete,active_config
 from executor import Executor,STATE,ROOT,atomic,pci,read
 
 WATCH=Path('/var/lib/lab-pcie-watch')
@@ -23,7 +23,8 @@ def quarantine_valid(config,probe,boot_policy=False):
 def enrollment(new_attempt=False,after_boot=False):
  assert os.geteuid()==0
  assert CONFIG.stat().st_uid==0 and not CONFIG.stat().st_mode&0o022, 'Enrollment config must be root-owned and not writable by other users'
- config=load(CONFIG);host_uuid=read('/sys/class/dmi/id/product_uuid');expected=validate_config(config,host_uuid)
+ boot=read('/proc/sys/kernel/random/boot_id')
+ config=active_config(load(CONFIG),boot);host_uuid=read('/sys/class/dmi/id/product_uuid');expected=validate_config(config,host_uuid)
  previous=load(STATE/'control.json') if (STATE/'control.json').exists() else None
  if after_boot:
   assert previous and previous.get("armed") and not previous.get("attempt_used"), "Boot validation cannot authorize or replenish recovery"
@@ -33,7 +34,7 @@ def enrollment(new_attempt=False,after_boot=False):
  assert not (STATE/'pending-boot-isolation.json').exists(),'Pending boot isolation requires operator survivor validation'
  assert not any(Path('/sys/module',m).exists() for m in ['nvidia_drm','nvidia_modeset'])
  assert shutil.disk_usage(STATE).free>1024**3
- inventory=load(WATCH/'inventory.json');heartbeat=load(WATCH/'status.json');boot=read('/proc/sys/kernel/random/boot_id')
+ inventory=load(WATCH/'inventory.json');heartbeat=load(WATCH/'status.json')
  assert inventory['identity']['host_uuid']==host_uuid and inventory['identity']['boot'].replace('-','')==boot.replace('-','') and heartbeat['boot']==boot and time.time()-heartbeat['updated_at']<120
  assert isinstance(heartbeat['journal_queue_drops'],int) and heartbeat['journal_queue_drops']>=0
  gpus={}
@@ -62,7 +63,7 @@ def enrollment(new_attempt=False,after_boot=False):
   assert not sf.MARKER.exists(), 'Review the persistent switch fence before changing enrollment'
   e['switch_fence']={**config['switch_fence'],'config_sha256':sf.digest(CONFIG)}
   sf.check_retained(e['switch_fence'],gpus,snapshot)
-  for root in {g['root_port'] for g in gpus.values()}:sf.branch(e,root)
+  sf.validate_branches(e)
  if config.get('persist_failed_isolation'):
   from boot_isolation import snapshot as boot_snapshot
   e['boot_isolation']=boot_snapshot(config)

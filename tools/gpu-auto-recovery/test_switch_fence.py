@@ -77,6 +77,28 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(len(self.p['expected_survivors']), 6)
         self.assertFalse(self.p['allow_automatic_reboot'])
 
+    def test_single_live_gpu_needs_an_isolated_empty_sibling(self):
+        off = self.e['gpus'].pop('gpu6')
+        self.e['ports'].pop(off['port'])
+        self.e['pci'].pop(off['bdf'])
+        self.e['ports'][self.e['gpus']['gpu7']['port']]['eligible'] = False
+        del self.i['gpu_after']['gpus']['gpu6']
+        with self.assertRaisesRegex(ValueError, 'verified sibling'):
+            sf.validate_branches(self.e)
+        port = off['port']
+        self.e['isolated_connections'] = [dict(port=port, gpu_uuid='gpu6',
+                                                path=self.e['pci'][port]['path'])]
+        sf.validate_branches(self.e)
+        self.assertIn('gpu7', self.plan()['expected_survivors'])
+        with self.assertRaises(ValueError):
+            sf.branch(self.e, off['root_port'])
+        for changes in (dict(gpu_uuid='gpu7'), dict(path='/wrong'), dict(port='missing')):
+            with patch.dict(self.e['isolated_connections'][0], changes), self.assertRaises(ValueError):
+                sf.validate_branches(self.e)
+        self.e['pci'][off['bdf']] = dict(path=self.e['pci'][port]['path'] + '/' + off['bdf'])
+        with self.assertRaisesRegex(ValueError, 'Unexpected device'):
+            sf.validate_branches(self.e)
+
     def test_complete_subtree_disappearance(self):
         self.i['trigger'] = [dict(kind='device_disappeared', bdf=b, time=199, boot='abcd')
                              for b in self.p['ports'] + self.p['quarantine_gpu_bdfs'] +

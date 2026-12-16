@@ -180,6 +180,7 @@ def recover_hardware(w, enrollment):
     require(sf.digest(w.e['peer_check']) == w.e['peer_sha256'], 'Peer checker changed')
     w.validate(Path(__file__).with_name('roundtrip.py').read_text(), expected=expected)
     present = checked_tree(w)
+    w.validate_isolations()
     if not complete:
         require(all(read(ROOT / b / 'driver_override') == sf.FENCE and
                     not (ROOT / b / 'driver').exists()
@@ -191,6 +192,12 @@ def recover_hardware(w, enrollment):
 def recorders(w):
     return [u for u, s in w.r['services'].items()
             if u in w.e['recorder_units'] and s['ActiveState'] == 'active']
+
+
+def startup_limit(count):
+    # SISC can load models serially, around three minutes per worker.
+    # Bound the observation period independently of the one reset budget.
+    return min(1800, max(420, 60 + 210 * count))
 
 
 def restore(w):
@@ -249,7 +256,7 @@ def restore(w):
             r['managed_after'] = sorted(running)
             r['vllm_after'] = sorted(workers)
             break
-        require(elapsed < 420, 'SISC jobs have not returned')
+        require(elapsed < startup_limit(len(wanted | busy)), 'SISC jobs have not returned')
         time.sleep(10)
     w.check_kernel_log_window()
 

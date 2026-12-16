@@ -202,6 +202,12 @@ class LiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             live.managed_devices([self.job(1)], ['GPU-2'])
 
+    def test_serial_model_startup_has_a_bounded_window(self):
+        self.assertEqual(live.startup_limit(1), 420)
+        for n in (6, 7, 8):
+            self.assertGreater(live.startup_limit(n), 190*n)
+        self.assertEqual(live.startup_limit(20), 1800)
+
     def test_restore_sisc_on_six_preserves_cpu_and_waits_for_workers(self):
         (self.state / 'HOLD').write_text('One recovery attempt in progress; do not auto-rearm.\n')
         jobs = [self.job(i) for i in range(2, 8)]
