@@ -154,6 +154,23 @@ device, fault outside the selected scope or failed validation after the drain
 keeps workloads held for review. The single authorization covers the full
 attempt, including any fallback.
 
+### Existing fleet configurations
+
+Keep reviewed GPU isolations and their quarantine files in place. The
+registered digest, disabled port and original UUID must agree. An already
+guarded, inactive launcher remains guarded. For physically empty positions,
+`switch_fence.empty_ports` records each port BDF as `port` and its full PCI
+`path`. The controller requires the original Switchtec port, zero negotiated
+width and no children. It never disables a port to satisfy enrollment.
+
+Register active DISC support timers or monitoring services separately in
+`switch_fence.auxiliary_units`. Each name maps to the absolute unit and
+drop-in paths with their SHA-256 digests. A change blocks the managed pause.
+Stopped containers with no automatic restart during normal daemon operation
+stay stopped. Active GPU jobs still require explicit SISC ownership.
+Enrollment retries a transient CUDA out-of-memory error twice, two seconds
+apart. Every GPU must complete the transfer. These checks issue no PCI reset.
+
 ## Health-based rearming for SISC
 
 Deploy `auto_rearm.py` with the matching controller and GPU recovery modules.

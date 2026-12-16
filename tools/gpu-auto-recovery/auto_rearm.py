@@ -215,7 +215,10 @@ def final_check(c, e, result):
 
 def guards(c, e, enrollment, offline):
     require(not any((c.STATE / n).exists() for n in
-                    ('HOLD', 'QUARANTINE', 'pending-boot-isolation.json')), 'Maintenance hold')
+                    ('HOLD', 'pending-boot-isolation.json')), 'Maintenance hold')
+    if (c.STATE / 'QUARANTINE').exists() or e.get('retained_quarantine_sha256'):
+        require((c.STATE / 'QUARANTINE').is_file(), 'Missing reviewed quarantine')
+        c.quarantine_valid(e, HealthProbe(e, c.command))
     sf.check_registration(e, c.CONFIG)
     verify_marker(c.load(enrollment), enrollment, offline)
 

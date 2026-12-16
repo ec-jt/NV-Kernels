@@ -72,8 +72,11 @@ def validate_branches(e):
         # absence of children at enrollment, arm and before an attempt.
         isolated = [item for item in e.get('isolated_connections', [])
                     if item['port'] in rows and item['path'] == rows[item['port']]['path']]
+        if per_gpu(e):
+            isolated.extend(item for item in e['switch_fence'].get('empty_ports', [])
+                            if item['port'] in rows and item['path'] == rows[item['port']]['path'])
         require(len(isolated) == 1 and not p['eligible'] and p['gpu_uuid'] == u
-                and p['root_port'] == root and isolated[0]['gpu_uuid'] not in e['gpus'],
+                and p['root_port'] == root and isolated[0].get('gpu_uuid') not in e['gpus'],
                 'Single active GPU requires verified sibling isolation')
         offline = isolated[0]['port']
         required = {g['port'], offline, up, mgmt, g['bdf']}

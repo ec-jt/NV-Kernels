@@ -104,6 +104,14 @@ class Executor:
    u=row['unit']
    if u.endswith(('.service','.timer','.path','.socket')) and (u.startswith(('disc-','nvidia','brigid','dcgm','snap.dcgm','lab-pcie-watch','switchtec-fleet-recorder','barfix139-')) or u in ('docker.service','docker.socket','install-p2p-kernel.service','geforce-gds-verify.service') or u in [x['unit'] for x in self.e.get('native_units',[])] or u in self.e.get('recorder_units',[])):
     result[u]=dict(x.split('=',1) for x in self.run(['systemctl','show',u,'-p','LoadState','-p','ActiveState','-p','SubState','-p','UnitFileState']).splitlines())
+  if self.e.get('retained_quarantine_sha256') and self.e.get('switch_fence',{}).get('per_gpu'):
+   # Already protected inactive launchers stay under their original guard.
+   for name in list(result):
+    file=Path('/etc/systemd/system')/(name+'.d')/'98-lab-gpu-recover.conf'
+    if read(file)=='[Unit]\nConditionPathExists=!/var/lib/lab-gpu-recover/QUARANTINE':
+     assert result[name]['ActiveState'] in ('inactive','failed') and (STATE/'QUARANTINE').is_file()
+     assert hashlib.sha256((STATE/'QUARANTINE').read_bytes()).hexdigest()==self.e['retained_quarantine_sha256']
+     del result[name]
   return result
  @staticmethod
  def binding(c):
@@ -132,6 +140,14 @@ class Executor:
   else:p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text)
   self.r.setdefault('guards',{})[unit]={'path':str(p),'text':text};self.save()
  def validate_isolations(self,boot_policy=False):
+  spec=self.e.get('switch_fence',{})
+  for item in spec.get('empty_ports',[]):
+   port=ROOT/item['port']
+   assert spec.get('per_gpu') and BDF.fullmatch(port.name)
+   assert str(port.resolve())==item['path'] and read(port/'vendor')=='0x11f8' and read(port/'device')=='0x4052'
+   assert port.name not in self.e['ports'] and self.config_valid(port) and (self.reg(port.name,'02')>>4)&15==6
+   assert read(port/'current_link_width')=='0', 'Previously empty port has an active link'
+   assert not any(port.resolve() in p.resolve().parents for p in ROOT.iterdir()), 'Previously empty port is populated'
   connections=self.e.get('isolated_connections',[])
   if boot_policy and connections:
    flags=[v.split('=',1)[1] for v in read('/proc/cmdline').split() if v.startswith('lab_gpu_isolate=')]

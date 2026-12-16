@@ -20,6 +20,12 @@ GROUPS = ('/system.slice/' + SISC, '/sisc.slice/' + SISC)
 def managed_devices(containers, allowed, offline=()):
     used = set()
     for c in containers:
+        # The daemon remains running. An inert container is never launched
+        # by the controller. The drain rechecks the complete running ID set.
+        if (c['State']['Running'] is False and c['State'].get('Status') in ('exited', 'created')
+                and not c['State'].get('Restarting') and not c['HostConfig'].get('AutoRemove')
+                and c['HostConfig']['RestartPolicy']['Name'] in ('no', 'unless-stopped')):
+            continue
         devices = Executor.binding(c)
         if devices == []:
             require('decider' not in c['Name'], 'Unmanaged launcher')
@@ -39,7 +45,7 @@ def vllm_workers(w):
     rows = w.run(['nvidia-smi', '--query-compute-apps=gpu_uuid,process_name',
                   '--format=csv,noheader'], 30)
     return {row.partition(',')[0].strip() for row in rows.splitlines()
-            if row.partition(',')[2].strip().startswith('VLLM::Worker')}
+            if row.partition(',')[2].strip().startswith(('VLLM::Worker', 'VLLM::EngineCore'))}
 
 
 def check_reset_support(e, plan):
@@ -56,6 +62,22 @@ def check_reset_support(e, plan):
         require((ROOT / b / 'reset_subordinate').is_file(), 'No subordinate reset on ' + b)
 
 
+def auxiliary(w, name):
+    """Only registered support units enter the managed pause and restart."""
+    units = w.e['switch_fence'].get('auxiliary_units', {})
+    if name not in units:
+        return False
+    require(name in ('disc-disk-guard.timer', 'disc-eyes-agent-v2.service',
+                     'disc-decider-updater-v2.timer', 'disc-eyes-stock.timer'),
+            'Unknown support unit')
+    props = dict(line.split('=', 1) for line in w.run(
+        ['systemctl', 'show', name, '-p', 'FragmentPath', '-p', 'DropInPaths']).splitlines())
+    paths = {props['FragmentPath'], *props['DropInPaths'].split()}
+    require(paths == set(units[name]) and all(sf.digest(p) == units[name][p] for p in paths),
+            'Support unit changed: ' + name)
+    return True
+
+
 def preflight(w, containers, services):
     e = w.e
     require([u['unit'] for u in e['native_units']] == [SISC] and not e.get('native_job_adapters')
@@ -66,7 +88,8 @@ def preflight(w, containers, services):
         require(s['ActiveState'] in ('active', 'inactive', 'failed'), 'Unstable service: ' + name)
         if s['ActiveState'] == 'active':
             require(name in DOCKER + (SISC,) or name in e['recorder_units'] or
-                    name.startswith(('nvidia', 'dcgm', 'snap.dcgm')), 'Unexpected launcher: ' + name)
+                    name.startswith(('nvidia', 'dcgm', 'snap.dcgm')) or auxiliary(w, name),
+                    'Unexpected launcher: ' + name)
         require(not (Path('/etc/systemd/system') / (name + '.d') /
                      '98-lab-gpu-recover.conf').exists(), 'Existing workload guard')
     unit = e['native_units'][0]

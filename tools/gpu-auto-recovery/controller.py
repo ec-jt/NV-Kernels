@@ -21,8 +21,18 @@ def command(args,timeout=40):
  p=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
  if p.returncode:raise RuntimeError(p.stderr or p.stdout)
  return p.stdout.strip()
+def enrollment_transfer(script,bdf):
+ # A busy GPU can briefly lack memory for a second CUDA context. Repeat
+ # only the read-only enrollment probe, never a hardware action.
+ for attempt in range(3):
+  try:return command(['python3',str(script),bdf],45)
+  except RuntimeError as exc:
+   if attempt==2 or not str(exc).rstrip().endswith('RuntimeError: CUDA error 2'):raise
+   time.sleep(2)
 def load(path):return json.loads(Path(path).read_text())
 def quarantine_valid(config,probe,boot_policy=False):
+ if config.get('retained_quarantine_sha256') and config.get('switch_fence',{}).get('per_gpu'):
+  assert (STATE/'QUARANTINE').is_file(), 'Missing reviewed quarantine'
  if (STATE/'QUARANTINE').exists():
   expected=config.get('retained_quarantine_sha256')
   assert expected and hashlib.sha256((STATE/'QUARANTINE').read_bytes()).hexdigest()==expected, 'Quarantine needs operator review'
@@ -76,7 +86,8 @@ def enrollment(new_attempt=False,after_boot=False):
   if config['switch_fence'].get('per_gpu'):
    assert config['switch_fence'].get('live_first') is True
    import gpu_recovery  # Verify the deployed module before arming.
-  assert not (STATE/'QUARANTINE').exists(), 'Review previous GPU quarantine first'
+  if (STATE/'QUARANTINE').exists():
+   assert e.get('retained_quarantine_sha256') and config['switch_fence'].get('per_gpu'), 'Review previous GPU quarantine first'
   assert not sf.MARKER.exists(), 'Review the persistent switch fence before changing enrollment'
   e['switch_fence']={**config['switch_fence'],'config_sha256':sf.digest(CONFIG)}
   sf.check_retained(e['switch_fence'],gpus,snapshot)
@@ -100,7 +111,7 @@ def enrollment(new_attempt=False,after_boot=False):
    assert all(newbars[i][1]-newbars[i][0]>=oldbars[i][1]-oldbars[i][0] for i in (0,1)), 'GPU BAR capacity shrank after boot'
  probe.start_kernel_log_window()
  roundtrip=Path(__file__).with_name('roundtrip.py')
- for u,g in gpus.items():command(['python3',str(roundtrip),g['bdf']],45)
+ for u,g in gpus.items():enrollment_transfer(roundtrip,g['bdf'])
  assert probe.gpu()=={u:{'bdf':g['bdf'],'action':'None','width':g['width']} for u,g in gpus.items()}
  probe.resource_check(gpus)
  probe.check_kernel_log_window()
@@ -152,7 +163,7 @@ def perform_switch(e,plan,incident):
   def recheck():
    assert load(STATE/'control.json')==current and current_enrollment(current)==e
    assert not (STATE/'HOLD').exists() and not (STATE/'pending-boot-isolation.json').exists()
-   assert not (STATE/'QUARANTINE').exists()
+   if (STATE/'QUARANTINE').exists():assert sf.per_gpu(e) and e.get('retained_quarantine_sha256')
    sf.check_prior(e,STATE/'enrollment.json')
    worker.identity()
    quarantine_valid(e,worker)
