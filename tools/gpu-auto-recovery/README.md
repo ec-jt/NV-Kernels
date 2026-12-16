@@ -2,8 +2,9 @@
 
 This opt-in userspace controller accompanies the isolation-capable lab kernel.
 Installing a kernel alone does not arm recovery. Each authorization covers
-one attempt. By default an operator must authorize the next one. SISC hosts and
-verified idle hosts can opt into health-based rearming below. The controller never reboots.
+one attempt. By default an operator must authorize the next one. SISC, verified idle
+and registered native hosts can opt into health-based rearming below. The
+controller never reboots.
 
 A root-owned `/etc/lab-gpu-recover/host.json` records `version: 1`, `host_uuid`,
 `expected_gpu_uuids`, `allow_managed_gpu_pause: true`, and the absolute
@@ -177,7 +178,7 @@ Enrollment probes use a process-local connection limit and target UUID.
 Enrollment retries a transient CUDA out-of-memory error twice, two seconds
 apart. Every GPU must complete the transfer. These checks issue no PCI reset.
 
-## Health-based rearming for SISC and idle hosts
+## Health-based rearming
 
 Deploy `auto_rearm.py` with the matching controller and GPU recovery modules.
 For automatic rearming add `"auto_rearm": true` alongside `enabled`, `live_first`
@@ -200,7 +201,7 @@ enrollment that includes it. It cannot revive a previously spent attempt.
    a fresh budget with the exact survivors and a new incident cutoff.
    Evidence from before that cutoff cannot trigger another recovery.
 
-The timer only considers completed, validated recoveries with restored jobs.
+The timer requires a completed recovery and validated workload state.
 A failed recovery, an operator disarm, fewer than two active GPUs or a change
 of boot during observation cannot issue a new budget. Maintenance holds,
 registration changes and missing fences block rearming. Inspect
@@ -216,6 +217,29 @@ SISC absent, no native adapters and no GPU jobs. It checks these conditions
 before and during recovery, on restoration and throughout rearming. The idle
 path never calls the Docker CLI or starts a workload supervisor. A role change
 requires new enrollment. The same stability and rate limits apply.
+
+For registered Brigid or prefill hosts, set `"native_rearm": true` alongside
+`enabled`, `live_first`, `per_gpu` and `auto_rearm` in `switch_fence`. This
+profile requires the native adapters below, SISC absent, Docker active and all
+running containers CPU-only. A matching CPU scheduler must be pinned. Every
+GPU job must have a registered owner. The controller can drain those jobs
+and attempt live recovery for one GPU or a switch. It preserves CPU jobs.
+
+A successful native recovery restores system services and keeps the native
+launchers stopped for GPU binding review, even if all devices return.
+`native_workloads` reports `held_for_binding_review` in the attempt result
+and renewed control record. An armed controller can protect healthy GPUs
+while application capacity remains offline. It never replays saved launch
+arguments or translates numerical GPU indexes to a smaller topology.
+
+The same five-minute window, minimum of two survivors and two-start limit
+apply. During observation the controller checks for no GPU jobs, unchanged
+CPU containers, matching native registration and the exact root-owned
+markers it created. Changed, missing or unrelated holds prevent renewal.
+A subsequent fault can use those same markers only while native work is
+absent. The controller never removes them. After an operator reviews the
+new bindings and releases all native markers, the next recovery rechecks
+ownership of every new GPU job. A system-wide hold always blocks rearming.
 
 The original `enrollment.json` stays intact. The boot gate uses its hash
 and physical identities to reapply the cumulative version 2 fence. Each

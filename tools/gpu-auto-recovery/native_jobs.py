@@ -3,7 +3,7 @@
 Native launchers remain held after partial recovery. This module never resets
 hardware and never reconstructs an unreviewed native workload on fewer GPUs.
 """
-import hashlib,json,os,re,signal,subprocess,time
+import hashlib,json,os,re,signal,stat,subprocess,time
 from pathlib import Path
 
 MARKER=Path('/etc/lab-gpu-recover-native/HOLD')
@@ -31,18 +31,44 @@ def send(row,sig):
         finally:os.close(fd)
     except ProcessLookupError:pass
 
+def hold_stamp(path):
+    """Identify this exact file, even if replaced by a marker with identical text."""
+    info = path.lstat()
+    assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == 0
+    assert not info.st_mode & 0o022 and info.st_size < 512
+    return [info.st_dev, info.st_ino, info.st_ctime_ns, digest(path)]
+
+
 class NativeJobs:
-    def __init__(self,config,evidence):self.config=config;self.evidence=Path(evidence);self.rows={}
+    def __init__(self, config, evidence, owned_hold=None):
+        self.config = config
+        self.evidence = Path(evidence)
+        self.rows = {}
+        self.owned_hold = owned_hold
+
+    def markers(self):
+        return [MARKER] + [Path(i['stop_marker']) for i in self.config if i['kind']=='prefill']
+
+    def unheld(self):
+        return not any(os.path.lexists(p) for p in self.markers())
+
+    def verify_hold(self):
+        assert self.owned_hold and self.owned_hold == {
+            str(p):hold_stamp(p) for p in self.markers()
+        }, 'Native workload hold changed'
+
     def verify(self):
         assert MARKER.parent.is_dir() and MARKER.parent.stat().st_uid==0 and not MARKER.parent.stat().st_mode&0o022
-        assert not MARKER.exists(),'Native launchers remain held for review'
+        if self.owned_hold is not None:
+            self.verify_hold()
+        else:
+            assert self.unheld(), 'Native launchers remain held for review'
         for item in self.config:
             assert item['kind'] in ('brigid','brigid_drafter','prefill') and item['uid']==1000
             for p,h in item['hashes'].items():assert Path(p).is_absolute() and digest(p)==h,'Native launcher or executable changed'
             if item['kind'] in ('brigid','brigid_drafter'):
                 assert str(MARKER) in Path(item['launch_module']).read_text(),'Native admission hook missing'
             else:
-                assert not Path(item['stop_marker']).exists(),'Prefill keeper is already held'
                 assert 'pp-server.stop' in Path(item['keeper_script']).read_text()
     def match(self,pid):
         row=process(pid,private=True);chain=[row]
@@ -82,10 +108,25 @@ class NativeJobs:
     def save(self):
         p=self.evidence/'native-launches.private.json';p.write_text(json.dumps(self.rows,indent=2)+'\n');p.chmod(0o600)
     def hold(self):
-        self.verify();MARKER.write_text('One GPU recovery attempt; native launches require manual survivor review.\n');MARKER.chmod(0o644)
-        for item in self.config:
-            if item['kind']=='prefill':
-                p=Path(item['stop_marker']);assert not p.exists();p.write_text('GPU recovery maintenance; retain until native job review.\n')
+        self.verify()
+        if self.owned_hold is not None:
+            assert not self.rows, 'Native jobs started while held'
+            return self.owned_hold
+        # Exclusive creation never replaces an operator's hold or follows a link.
+        stamps = {}
+        for p in self.markers():
+            with p.open('x') as f:
+                f.write('GPU recovery '+self.evidence.name+'; review native job bindings before launch.\n')
+                f.flush()
+                os.fchmod(f.fileno(), 0o644)
+                os.fsync(f.fileno())
+                info = os.fstat(f.fileno())
+                stamps[str(p)] = hold_stamp(p)
+                assert stamps[str(p)][:3] == [info.st_dev, info.st_ino, info.st_ctime_ns]
+        self.owned_hold = stamps
+        self.verify_hold()
+        return stamps
+
     def drain(self):
         targets={r['target']['pid']:r for r in self.rows.values()}
         for r in targets.values():
@@ -115,7 +156,7 @@ class NativeJobs:
             a=parent['argv']
             assert parent['uid']==1000 and a[:4]==['python3','-B','-u','-c'] and len(a)==5 and re.fullmatch(r"import sys; exec\(compile\(sys.stdin.buffer.read\(\d+\), 'loom-brigid-dashboard', 'exec'\)\)",a[4]),'GPU reader owner is not the registered dashboard'
             checked.append({'parent':parent,'child':child})
-        self.paused_readers=[]
+        if not hasattr(self,'paused_readers'):self.paused_readers=[]
         for row in checked:
             self.paused_readers.append(row);self.save_readers()
             send(row['parent'],signal.SIGSTOP)

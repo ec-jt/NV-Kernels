@@ -160,6 +160,8 @@ def perform_switch(e,plan,incident):
   current=load(STATE/'control.json')
   if not current.get('armed') or current.get('attempt_used') or current_enrollment(current)!=e:return
   worker=Executor(e,plan)
+  if e['switch_fence'].get('native_rearm'):
+   worker.native_hold=current.get('native_hold')
   def recheck():
    assert load(STATE/'control.json')==current and current_enrollment(current)==e
    assert not (STATE/'HOLD').exists() and not (STATE/'pending-boot-isolation.json').exists()

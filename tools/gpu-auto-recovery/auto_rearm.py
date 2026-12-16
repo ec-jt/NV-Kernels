@@ -1,4 +1,4 @@
-"""Opt-in same-boot rearming for verified SISC and idle host recoveries.
+"""Opt-in same-boot rearming for verified GPU recoveries.
 
 The enrollment stays immutable. One atomic control record advances the active
 subset and the incident cutoff. A separate cumulative boot fence always uses
@@ -143,8 +143,13 @@ def schedule(control, e, enrollment, result):
         control['rearm_reason'] = 'No spare GPU for another recovery'
         return
     verify_marker(json.loads(enrollment.read_text()), enrollment, old | newly)
-    control['rearm_pending'] = dict(enrollment_sha256=sf.digest(enrollment),
-                                    offline=sorted(old | newly), boot=e['boot'])
+    pending_cycle = dict(enrollment_sha256=sf.digest(enrollment),
+                         offline=sorted(old | newly), boot=e['boot'])
+    if live.native(e):
+        require(result.get('native_workloads') == 'held_for_binding_review'
+                and result.get('native_hold'), 'Missing native launch hold evidence')
+        pending_cycle['native_hold'] = result['native_hold']
+    control['rearm_pending'] = pending_cycle
 
 
 def telemetry(c, e):
@@ -173,6 +178,12 @@ def sample(c, e, result):
             read('/proc/sys/kernel/random/boot_id') == e['boot'], 'Different host or boot')
     probe = HealthProbe(e, c.command)
     require(probe.gpu() == result['survivors'], 'Survivor inventory or health changed')
+    if live.native(e):
+        live.native_quiet(probe, result)
+        probe.validate_isolations()
+        check_pins(e)
+        return telemetry(c, e) + ['native', c.command(['systemctl', 'show', 'docker.service',
+                                                       '-p', 'ActiveEnterTimestampMonotonic', '--value'])]
     if live.idle_only(e):
         live.verify_idle(probe)
         probe.validate_isolations()
@@ -204,6 +215,8 @@ def final_check(c, e, result):
         require(snapshot[g['bdf']]['driver'] == 'nvidia' and
                 read(ROOT / g['bdf'] / 'driver_override') in ('', '(null)'),
                 'Unexpected GPU binding')
+    if live.native(e):
+        w.native_hold = result['native_hold']
     containers = w.preflight_workloads()
     live.preflight(w, containers, w.services())
     require(set(result['managed_after']) <= set(w.r['managed_before']) and
@@ -252,6 +265,10 @@ def observe(c, control):
             and all(g['action'] == 'None' and g['bdf'] == e['gpus'][u]['bdf'] and
                     g['width'] >= e['gpus'][u]['width'] for u, g in result['survivors'].items()),
             'Invalid successful attempt record')
+    if live.native(e):
+        require(result.get('native_workloads') == 'held_for_binding_review'
+                and p.get('native_hold') and p['native_hold'] == result.get('native_hold'),
+                'Changed native hold evidence')
     guards(c, e, enrollment, p['offline'])
     stamp = sample(c, e, result)
     now = time.monotonic()
@@ -283,6 +300,8 @@ def observe(c, control):
                    enrolled_at=armed, auto_cycle=cycle, recovery_times=history,
                    previous_budget_id=control['budget_id'], previous_attempt=control['attempt'],
                    active_uuids=sorted(e['gpus']), isolated_uuids=p['offline'], validation=validation)
+    if live.native(e):
+        renewed.update(native_hold=p['native_hold'], native_workloads=result['native_workloads'])
     require(renewed['budget_id'] != control['budget_id'], 'Duplicate budget ID')
     atomic(path, renewed)
 

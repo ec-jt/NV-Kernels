@@ -194,11 +194,20 @@ class Executor:
   self.native_jobs=None
   if self.e.get('native_job_adapters'):
    from native_jobs import NativeJobs
-   self.native_jobs=NativeJobs(self.e['native_job_adapters'],self.w);self.native_jobs.verify();self.native_jobs.inspect_all()
+   owned=getattr(self,'native_hold',None) if self.e.get('switch_fence',{}).get('native_rearm') else None
+   self.native_jobs=NativeJobs(self.e['native_job_adapters'],self.w,owned)
+   # After operator review all native holds can be removed together. Require
+   # fresh ownership verification for the next fault, never during rearming.
+   if owned and self.plan['action'] in ('recover_gpu','recover_switch') and self.native_jobs.unheld():
+    self.native_jobs.owned_hold=None
+   self.native_jobs.verify();self.native_jobs.inspect_all()
   jobs=self.run(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader'],30)
   for line in jobs.splitlines():
    pid=line.split(',')[0].strip()
    assert pid.isdigit(), 'GPU process enumeration failed'
+   if self.native_jobs and self.e.get('switch_fence',{}).get('native_rearm'):
+    self.native_jobs.match(int(pid))
+    continue
    group=read(Path('/proc')/pid/'cgroup')
    assert group is None or any(cid in group for cid in running) or any(v and any(line.split(':',2)[-1]==v or line.split(':',2)[-1].startswith(v+'/') for line in group.splitlines()) for v in native.values()) or (self.native_jobs and self.native_jobs.match(int(pid))),'Native GPU jobs require a registered service adapter'
   approved=self.approved_module_blocks()
@@ -213,7 +222,10 @@ class Executor:
   self.run(['journalctl','-k','-b','--no-pager','-n','3000'],40)
   if before_drain:before_drain(containers)
   self.r['drain_started']=True
-  if getattr(self,'native_jobs',None):self.native_jobs.hold()
+  if getattr(self,'native_jobs',None):
+   reusing_hold=self.native_jobs.owned_hold is not None
+   self.r['native_hold']=self.native_jobs.hold()
+   self.save()
   self.phase('draining');(STATE/'HOLD').write_text('One recovery attempt in progress; do not auto-rearm.\n')
   for u,s in self.r['services'].items():
    if s['LoadState']=='loaded' and not s['UnitFileState'].startswith('masked'):self.guard(u,STATE/'HOLD')
@@ -228,6 +240,7 @@ class Executor:
    current=set(self.run(['docker','ps','-q','--no-trunc']).splitlines())
    assert current<={c['id'] for c in self.r['containers'] if c['running']}, 'New containers during drain'
    managed=sorted(current-set(self.r['cpu_kept']))
+   if getattr(self,'native_jobs',None):assert not managed,'Unexpected container during native drain'
    if managed:self.run(['docker','stop','--time','60',*managed],90)
   else:self.stop_containers()
   if self.r.get('docker_running',True):assert set(self.run(['docker','ps','-q','--no-trunc']).splitlines())==set(self.r.get('cpu_kept',[]))
@@ -235,7 +248,10 @@ class Executor:
   if getattr(self,'native_jobs',None):
    self.native_jobs.inspect_all()
    for line in self.run(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader'],30).splitlines():self.native_jobs.match(int(line.split(',')[0]))
+   if reusing_hold and self.native_jobs.rows:
+    raise AssertionError('Native work returned while held')
    self.native_jobs.drain()
+   self.native_jobs.verify_hold()
   self.ensure_devices_idle()
  def stop_containers(self):
   for c in self.r['containers']:

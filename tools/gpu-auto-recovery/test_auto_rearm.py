@@ -52,7 +52,7 @@ class RearmTests(unittest.TestCase):
             return 'host'
         return executor.read(path)
 
-    def complete(self, failed=(), phase=None, e=None, control=None):
+    def complete(self, failed=(), phase=None, e=None, control=None, **extra):
         e = e or self.e
         control = control or {'budget_id': 'initial'}
         offline = sorted(set(e.get('offline', {})) | set(failed))
@@ -63,6 +63,7 @@ class RearmTests(unittest.TestCase):
         result = dict(passed=True, phase=phase, plan=self.p, survivors=survivors,
                       survivor_admission_opened=True, failed_uuids=sorted(failed),
                       expected_after_recovery=sorted(survivors), managed_after=[], vllm_after=[])
+        result.update(extra)
         executor.atomic(self.attempt / 'result.json', result)
         control.update(state=phase, started=self.clock-50, finished=self.clock-5,
                        attempt=str(self.attempt), plan=self.p, armed=False, attempt_used=True,
@@ -104,6 +105,43 @@ class RearmTests(unittest.TestCase):
         self.assertEqual(len(sf.single_plan(e, 'gpu1', 'missing')['expected_survivors']), 6)
         self.assertEqual(len(sf.branch(e, '0000:10:03.1')['expected_survivors']), 5)
         self.assertEqual(c.load(self.file), self.e)
+
+    def test_native_rearm_retains_hold_and_passes_it_to_next_recovery(self):
+        self.e['switch_fence']['native_rearm'] = True
+        executor.atomic(self.file, self.e)
+        (self.root / self.e['gpus']['gpu0']['bdf']).unlink()
+        record = {'hold':[1,2,3,'digest']}
+        self.complete(['gpu0'], native_hold=record, native_workloads='held_for_binding_review')
+        renewed = self.stable()
+        self.assertTrue(renewed['armed'], renewed)
+        self.assertEqual(renewed['native_hold'], record)
+        self.assertEqual(renewed['native_workloads'], 'held_for_binding_review')
+        current = c.current_enrollment(renewed)
+        self.assertEqual(len(current['gpus']), 7)
+        plan = sf.single_plan(current, 'gpu2', 'missing')
+        w = Mock(w=self.attempt, r={})
+        with patch.object(c, 'Executor', return_value=w), patch.object(c, 'print'), \
+             patch.object(c, 'open', return_value=(self.tmp/'lock').open('a+')), \
+             patch.object(c, 'decide', return_value=plan), \
+             patch.object(sf, 'execute', side_effect=ValueError('preflight stop')) as execute:
+            executor.atomic(self.state/'status.json', self.h)
+            executor.atomic(self.state/'latest-incident.json', self.i)
+            c.perform_switch(current, plan, self.i)
+        execute.assert_called_once()
+        self.assertEqual(w.native_hold, record)
+
+    def test_native_rearm_rejects_changed_or_missing_hold_evidence(self):
+        self.e['switch_fence']['native_rearm'] = True
+        executor.atomic(self.file, self.e)
+        with self.assertRaisesRegex(ValueError, 'Missing native'):
+            self.complete()
+        self.complete(native_hold={'hold':[1,2,3,'digest']}, native_workloads='held_for_binding_review')
+        path = self.attempt/'result.json'
+        executor.atomic(path, dict(c.load(path), native_hold={'hold':'replacement'}))
+        r = self.tick(15)
+        self.assertTrue(r['attempt_used'])
+        self.assertIn('Changed native', r['rearm_reason'])
+        self.sample.assert_not_called()
 
     def test_dead_switch_retains_both_and_boot_gate(self):
         self.complete(['gpu0', 'gpu1'])

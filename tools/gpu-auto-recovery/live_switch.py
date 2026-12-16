@@ -126,9 +126,45 @@ def verify_idle(w):
             'Idle host has GPU work')
 
 
+def native(e):
+    return e.get('switch_fence', {}).get('native_rearm') is True
+
+
+def native_role(w):
+    e = w.e
+    spec = e['switch_fence']
+    kinds = [item['kind'] for item in e['native_job_adapters']]
+    require(native(e) and sf.per_gpu(e) and spec.get('auto_rearm') is True
+            and not idle_only(e) and not e.get('native_units') and not spec.get('managed_pairs')
+            and kinds in (['brigid'], ['brigid', 'brigid_drafter'], ['prefill']),
+            'Invalid native recovery profile')
+    require(w.run(['systemctl', 'show', SISC, '-p', 'LoadState', '--value']) == 'not-found'
+            and w.run(['systemctl', 'is-active', 'docker.service']) == 'active',
+            'Native host changed role')
+
+
+def native_quiet(w, result):
+    """Only the controller's own native admission markers can remain in effect."""
+    from native_jobs import NativeJobs
+    native_role(w)
+    require(result.get('native_hold') and not result['managed_before']
+            and not result['vllm_before'], 'Missing native drain evidence')
+    jobs = NativeJobs(w.e['native_job_adapters'], STATE, result['native_hold'])
+    jobs.verify()
+    require(not w.run(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader'], 30),
+            'Native GPU work returned during hold')
+    require(set(w.run(['docker', 'ps', '-q', '--no-trunc']).splitlines()) == set(result['cpu_kept']),
+            'CPU workload changed during native recovery')
+
+
 def preflight(w, containers, services):
     e = w.e
-    if idle_only(e):
+    if native(e):
+        native_role(w)
+        require(w.r['docker_running'] and services['lab-pcie-watch.service']['ActiveState'] == 'active'
+                and w.native_jobs and (not w.native_jobs.owned_hold or not w.native_jobs.rows),
+                'Native admission changed')
+    elif idle_only(e):
         verify_idle(w)
         require(not containers and not w.r['docker_running']
                 and services['lab-pcie-watch.service']['ActiveState'] == 'active',
@@ -146,7 +182,7 @@ def preflight(w, containers, services):
                     'Unexpected launcher: ' + name)
         require(not (Path('/etc/systemd/system') / (name + '.d') /
                      '98-lab-gpu-recover.conf').exists(), 'Existing workload guard')
-    if not idle_only(e):
+    if not idle_only(e) and not native(e):
         unit = e['native_units'][0]
         props = dict(line.split('=', 1) for line in w.run(
             ['systemctl', 'show', SISC, '-p', 'MainPID', '-p', 'DropInPaths']).splitlines())
@@ -168,6 +204,10 @@ def preflight(w, containers, services):
                     'Scheduler binding changed')
             w.r['cpu_kept'].append(c['Id'])
     w.r['vllm_before'] = sorted(vllm_workers(w))
+    if native(e):
+        require(not w.r['managed_before'] and not w.r['vllm_before']
+                and {c['Id'] for c in containers if c['State']['Running']} == set(w.r['cpu_kept']),
+                'Unexpected managed workload on native host')
     w.save()
 
 
@@ -322,7 +362,10 @@ def restore(w):
     require(set(r['survivors']) == expected and w.gpu() == r['survivors'],
             'Unvalidated survivor set')
     idle = idle_only(w.e)
-    if idle:
+    held_native = native(w.e)
+    if held_native:
+        native_quiet(w, r)
+    elif idle:
         verify_idle(w)
         require(not r['docker_running'] and not r['cpu_kept'] and not r['managed_before']
                 and not r['vllm_before'], 'Unexpected idle workload')
@@ -346,12 +389,18 @@ def restore(w):
     active = [u for u, s in r['services'].items() if s['ActiveState'] == 'active'
               and u not in DOCKER + (SISC,)]
     for u in ('nvidia-persistenced.service', 'nvidia-cdi-refresh.service'):
-        if u in active or (not idle and u == 'nvidia-cdi-refresh.service' and u in r['services']):
+        if u in active or (not idle and not held_native and u == 'nvidia-cdi-refresh.service' and u in r['services']):
             w.run(['systemctl', 'start', u], 90)
             if u in active:
                 active.remove(u)
-    for u in active + ([] if idle else [SISC]):
+    for u in active + ([] if idle or held_native else [SISC]):
         w.run(['systemctl', 'start', u], 120)
+    if held_native:
+        native_quiet(w, r)
+        require(w.gpu() == r['survivors'], 'GPU changed during native restoration')
+        r.update(managed_after=[], vllm_after=[], native_workloads='held_for_binding_review')
+        w.check_kernel_log_window()
+        return
     if idle:
         verify_idle(w)
         require(w.gpu() == r['survivors'], 'GPU changed after idle restoration')
@@ -395,6 +444,8 @@ def recover(w, recheck, consume, enrollment):
 
     try:
         w.capture_and_drain(before_drain=authorize)
+        if native(w.e):
+            w.native_jobs.verify()
         recover_hardware(w, enrollment)
         restore(w)
     except Exception:
@@ -409,6 +460,13 @@ def recover(w, recheck, consume, enrollment):
                 except Exception as exc:
                     w.r.setdefault('recorder_errors', {})[unit] = str(exc)[:300]
         raise
+    finally:
+        if native(w.e) and getattr(w, 'native_jobs', None):
+            w.native_jobs.resume_dashboard_readers()
+    if native(w.e):
+        require(all('resume_error' not in p for p in getattr(w.native_jobs, 'paused_readers', [])),
+                'Dashboard reader failed to resume')
+        native_quiet(w, w.r)
     w.r['passed'] = True
     if w.r.get('failed_uuids'):
         w.phase('gpu_isolation_validated')
