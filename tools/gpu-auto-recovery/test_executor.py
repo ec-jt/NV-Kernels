@@ -5,6 +5,14 @@ from executor import Executor
 import controller
 
 class ExecutionGuards(unittest.TestCase):
+ def test_unit_inventory_ignores_multiline_descriptions(self):
+  worker=Executor.__new__(Executor);worker.e={'native_units':[{'unit':'sisc-node.service'}]}
+  worker.run=Mock(side_effect=[json.dumps([
+   {'unit':'storage.service','description':'Storage\n\n nvidia-fake.service'},
+   {'unit':'sisc-node.service','description':'GPU supervisor'}]),'ActiveState=active'])
+  self.assertEqual(worker.services(),{'sisc-node.service':{'ActiveState':'active'}})
+  self.assertIn('--output=json',worker.run.call_args_list[0].args[0])
+  self.assertEqual(worker.run.call_count,2)
  def test_fault_during_reset_is_not_hidden_by_later_validation_start(self):
   worker=Executor.__new__(Executor);worker.r={'validation_started':9999,'commands':[{'rc':0,'err':''}]};worker.save=Mock()
   worker.run=Mock(side_effect=['old triggering fault\n-- cursor: s=abc;i=123\n','UBSAN: array-index-out-of-bounds during reset'])

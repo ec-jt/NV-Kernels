@@ -95,8 +95,10 @@ class Executor:
      assert any(assigned(w) and bool(w[2]&0x2000)==bool(bar[2]&0x2000) and w[0]<=bar[0]<=bar[1]<=w[1] for w in wins),(p.name,parent.name)
  def services(self):
   result={}
-  for line in self.run(['systemctl','list-units','--all','--plain','--no-legend']).splitlines():
-   u=line.split()[0]
+  # A service description can contain blank lines and unit-like text.
+  units=json.loads(self.run(['systemctl','list-units','--all','--plain','--no-legend','--output=json']))
+  for row in units:
+   u=row['unit']
    if u.endswith(('.service','.timer','.path','.socket')) and (u.startswith(('disc-','nvidia','brigid','dcgm','snap.dcgm','lab-pcie-watch','switchtec-fleet-recorder','barfix139-')) or u in ('docker.service','docker.socket','install-p2p-kernel.service','geforce-gds-verify.service') or u in [x['unit'] for x in self.e.get('native_units',[])] or u in self.e.get('recorder_units',[])):
     result[u]=dict(x.split('=',1) for x in self.run(['systemctl','show',u,'-p','LoadState','-p','ActiveState','-p','SubState','-p','UnitFileState']).splitlines())
   return result
