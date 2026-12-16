@@ -62,7 +62,7 @@ def validate_branches(e):
     for root in {g['root_port'] for g in e['gpus'].values()}:
         group = [(u, g) for u, g in e['gpus'].items() if g['root_port'] == root]
         if len(group) != 1:
-            branch(e, root)
+            branch(e, root, inventory_only=True)
             continue
         u, g = group[0]
         p = e['ports'][g['port']]
@@ -93,10 +93,14 @@ def validate_branches(e):
                     'Unexpected endpoint beside isolation')
 
 
-def branch(e, root):
+def branch(e, root, *, inventory_only=False):
     """Derive the pair solely from one previously verified GPU-only switch."""
     pair = {u: g for u, g in e['gpus'].items() if g['root_port'] == root}
-    require(len(pair) == 2 and len(e['gpus']) >= 4, 'No complete pair or no survivors')
+    reduced = per_gpu(e) and e['switch_fence'].get('auto_rearm') is True
+    # The last pair can still handle a single loss. It cannot reset as a
+    # whole unless another live GPU will remain outside the reset scope.
+    enough = len(e['gpus']) >= 4 or (reduced and (inventory_only or len(e['gpus']) > 2))
+    require(len(pair) == 2 and enough, 'No complete pair or no survivors')
     devices = {g['bdf'] for g in pair.values()}
     ports = {g['port'] for g in pair.values()}
     require(len(ports) == len(devices) == 2, 'Duplicate port or GPU')
@@ -219,6 +223,9 @@ def select(e, incident, now):
                 xids.add(b.lower() + '.0')
         elif v.get('kind') in ('gpu_missing_from_nvml', 'gpu_recovery_requested'):
             u = v.get('uuid')
+            if (v['kind'] == 'gpu_missing_from_nvml' and u in e.get('offline', {})
+                    and e['offline'][u]['bdf'] == v.get('bdf')):
+                continue
             if u not in e['gpus'] or e['gpus'][u]['bdf'] != v.get('bdf'):
                 return skip('Conflicting GPU report')
             reports.add((u, 'missing' if v['kind'] == 'gpu_missing_from_nvml' else v.get('action')))
@@ -382,7 +389,10 @@ def boot_gate(enrollment):
                                          '--value', unit], text=True, timeout=8).strip()
         require(state in ('inactive', 'failed'), 'Workloads already started')
     check_files(e['switch_fence'])
-    if 'targets' in m:
+    if m.get('version') == 2:
+        from auto_rearm import boot_gate as apply_saved
+        apply_saved(e, enrollment, m)
+    elif 'targets' in m:
         apply_pair(e, m['plan'], boot=True, targets=m['targets'])
     else:
         apply_pair(e, m['plan'], boot=True)
@@ -390,6 +400,10 @@ def boot_gate(enrollment):
 
 def persist_pair(worker, enrollment, *, drained=False, targets=None):
     e, plan = worker.e, worker.plan
+    if e['switch_fence'].get('auto_rearm'):
+        from auto_rearm import persist
+        require(drained and per_gpu(e) and targets, 'Expected drained GPU recovery')
+        return persist(worker, enrollment, targets)
     require(json.loads(enrollment.read_text()) == e, 'Enrollment changed')
     # The original policy fences the pair. Per-GPU recovery can reduce
     # that scope after a partial return, only with the driver down.
@@ -414,11 +428,19 @@ def persist_pair(worker, enrollment, *, drained=False, targets=None):
     worker.r['fenced'] = True
 
 
+def check_prior(e, enrollment):
+    if e['switch_fence'].get('auto_rearm'):
+        from auto_rearm import verify_prior
+        verify_prior(e, enrollment)
+    else:
+        require(not MARKER.exists(), 'Existing switch fence needs review')
+
+
 def execute(worker, recheck, consume, enrollment):
     """The caller holds the maintenance lock throughout, including consumption."""
     e, plan = worker.e, worker.plan
     worker.identity()
-    require(not MARKER.exists(), 'Existing switch fence needs review')
+    check_prior(e, enrollment)
     require(not (STATE / 'pending-boot-isolation.json').exists(), 'Pending boot isolation')
     confirm(worker, plan)
     time.sleep(2)

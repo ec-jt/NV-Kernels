@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Explicitly enrolled same-boot recovery; one attempt per explicit arm, never a reset loop."""
-import argparse,fcntl,hashlib,json,os,shutil,subprocess,time
+"""Explicitly enrolled same-boot recovery; one attempt per authorization with opt-in health checks."""
+import argparse,fcntl,hashlib,json,os,shutil,subprocess,sys,time
 from pathlib import Path
 from policy import decide
 from enrollment_config import validate_config,prepare_allowed,metadata_complete,active_config
@@ -8,6 +8,15 @@ from executor import Executor,STATE,ROOT,atomic,pci,read
 
 WATCH=Path('/var/lib/lab-pcie-watch')
 CONFIG=Path('/etc/lab-gpu-recover/host.json')
+def maintenance_lock():
+ return open('/run/lock/danucore-gpu-maintenance.lock','a+')
+def current_enrollment(control):
+ path=STATE/'enrollment.json'
+ base=load(path)
+ if 'auto_cycle' in control:
+  from auto_rearm import active
+  return active(base,control,path)
+ return base
 def command(args,timeout=40):
  p=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
  if p.returncode:raise RuntimeError(p.stderr or p.stdout)
@@ -60,6 +69,10 @@ def enrollment(new_attempt=False,after_boot=False):
   assert config['switch_fence'].get('enabled') is True, 'Invalid switch fence mode'
   assert isinstance(config['switch_fence'].get('live_first',False),bool), 'Invalid live recovery mode'
   assert isinstance(config['switch_fence'].get('per_gpu',False),bool), 'Invalid GPU recovery mode'
+  assert isinstance(config['switch_fence'].get('auto_rearm',False),bool), 'Invalid auto rearm mode'
+  if config['switch_fence'].get('auto_rearm'):
+   assert config['switch_fence'].get('per_gpu') is True
+   import auto_rearm
   if config['switch_fence'].get('per_gpu'):
    assert config['switch_fence'].get('live_first') is True
    import gpu_recovery  # Verify the deployed module before arming.
@@ -102,7 +115,11 @@ def enrollment(new_attempt=False,after_boot=False):
  atomic(STATE/'enrollment.json',e)
  atomic(STATE/'enrollment-containers.private.json',cs)
  budget=(previous or {}).get('budget_id') if after_boot else str(time.time_ns())
- atomic(STATE/'control.json',{'state':'armed' if after_boot else 'prepared','attempt_used':False,'armed':after_boot,'enrolled_at':e['armed_at'],'budget_id':budget,'revalidated_after_boot':after_boot,'previous_boot':old['boot'] if after_boot else None})
+ control=dict(state='armed' if after_boot else 'prepared',attempt_used=False,armed=after_boot,
+              enrolled_at=e['armed_at'],budget_id=budget,revalidated_after_boot=after_boot,
+              previous_boot=old['boot'] if after_boot else None)
+ if after_boot and 'recovery_times' in previous:control['recovery_times']=previous['recovery_times']
+ atomic(STATE/'control.json',control)
  print(json.dumps({'state':'prepared','gpus':len(gpus),'containers':len(cs),'boot':boot}))
  return e
 
@@ -130,12 +147,13 @@ def perform_switch(e,plan,incident):
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:return
   current=load(STATE/'control.json')
-  if not current.get('armed') or current.get('attempt_used') or load(STATE/'enrollment.json')!=e:return
+  if not current.get('armed') or current.get('attempt_used') or current_enrollment(current)!=e:return
   worker=Executor(e,plan)
   def recheck():
-   assert load(STATE/'control.json')==current and load(STATE/'enrollment.json')==e
+   assert load(STATE/'control.json')==current and current_enrollment(current)==e
    assert not (STATE/'HOLD').exists() and not (STATE/'pending-boot-isolation.json').exists()
-   assert not sf.MARKER.exists() and not (STATE/'QUARANTINE').exists()
+   assert not (STATE/'QUARANTINE').exists()
+   sf.check_prior(e,STATE/'enrollment.json')
    worker.identity()
    quarantine_valid(e,worker)
    sf.check_registration(e,CONFIG)
@@ -155,6 +173,9 @@ def perform_switch(e,plan,incident):
    elif plan['action']=='recover_gpu':state='gpu_recovered_validated'
    current.update(state=state,finished=time.time(),active_uuids=sorted(worker.r.get('survivors',{})),
                   isolated_uuids=worker.r.get('failed_uuids',[]))
+   if e['switch_fence'].get('auto_rearm'):
+    from auto_rearm import schedule
+    schedule(current,e,STATE/'enrollment.json',worker.r)
   except Exception as exc:
    worker.r['error']=str(exc)[:500]
    if worker.r.get('drain_started'):
@@ -168,8 +189,12 @@ def perform_switch(e,plan,incident):
 
 def tick():
  control=load(STATE/'control.json')
- if not control.get('armed') or control.get('attempt_used'):return
- e=load(STATE/'enrollment.json')
+ if not control.get('armed') or control.get('attempt_used'):
+  if 'rearm_pending' in control:
+   from auto_rearm import poll
+   poll(sys.modules[__name__],control)
+  return
+ e=current_enrollment(control)
  if read('/proc/sys/kernel/random/boot_id')!=e['boot']:
   if not load(CONFIG).get('revalidate_after_boot'):
    control.update(armed=False,state='rearm_required_after_boot');atomic(STATE/'control.json',control);return

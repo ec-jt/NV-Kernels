@@ -183,6 +183,12 @@ def recover_devices(w, enrollment, block):
     w.validate(Path(__file__).with_name('roundtrip.py').read_text(), expected=expected)
     present = live.checked_tree(w)
     w.validate_isolations()
+    if e['switch_fence'].get('auto_rearm'):
+        import auto_rearm
+        import json
+        auto_rearm.check_pins(e)
+        auto_rearm.verify_marker(json.loads(enrollment.read_text()), enrollment,
+                                 set(e.get('offline', {})) | failed)
     for port in w.r.get('disabled_ports', []):
         require(not children(port) and w.reg(port, '10') & 0x10, 'Lost port isolation')
     for u in failed:

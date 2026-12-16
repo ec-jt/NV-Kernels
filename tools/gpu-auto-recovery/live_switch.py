@@ -17,7 +17,7 @@ DOCKER = ('docker.service', 'docker.socket')
 GROUPS = ('/system.slice/' + SISC, '/sisc.slice/' + SISC)
 
 
-def managed_devices(containers, allowed):
+def managed_devices(containers, allowed, offline=()):
     used = set()
     for c in containers:
         devices = Executor.binding(c)
@@ -25,7 +25,8 @@ def managed_devices(containers, allowed):
             require('decider' not in c['Name'], 'Unmanaged launcher')
             continue
         labels = c['Config'].get('Labels') or {}
-        require(devices and len(devices) == 1 and devices[0] in allowed
+        require(devices and len(devices) == 1 and (devices[0] in allowed or
+                (not c['State']['Running'] and devices[0] in offline))
                 and labels.get('sisc') and str(labels.get('sisc.card', '')).isdigit()
                 and c['HostConfig']['RestartPolicy']['Name'] == 'no'
                 and not c['HostConfig'].get('AutoRemove'), 'Unmanaged GPU job')
@@ -81,7 +82,7 @@ def preflight(w, containers, services):
     require(not any(Path('/sys/module', m).exists() for m in ('nvidia_drm', 'nvidia_modeset')),
             'Display driver present')
     check_reset_support(e, w.plan)
-    w.r['managed_before'] = sorted(managed_devices(containers, e['gpus']))
+    w.r['managed_before'] = sorted(managed_devices(containers, e['gpus'], e.get('offline', ())))
     w.r['vllm_before'] = sorted(vllm_workers(w))
     w.save()
 

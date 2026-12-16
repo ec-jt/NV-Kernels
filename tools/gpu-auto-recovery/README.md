@@ -1,8 +1,9 @@
-# One-attempt GPU recovery controller
+# GPU recovery controller
 
 This opt-in userspace controller accompanies the isolation-capable lab kernel.
-Installing a kernel alone does not arm recovery. An attempt is one explicitly
-authorized budget, **not one attempt per boot**. The controller never reboots.
+Installing a kernel alone does not arm recovery. Each authorization covers
+one attempt. By default an operator must authorize the next one. SISC hosts
+can opt into health-based rearming below. The controller never reboots.
 
 A root-owned `/etc/lab-gpu-recover/host.json` records `version: 1`, `host_uuid`,
 `expected_gpu_uuids`, `allow_managed_gpu_pause: true`, and the absolute
@@ -151,7 +152,46 @@ Unreliable inventory, losses across multiple switches, corrected errors
 alone or a slow link alone cannot select an automatic reset. An unexpected
 device, fault outside the selected scope or failed validation after the drain
 keeps workloads held for review. The single authorization covers the full
-attempt, including any fallback. A second incident needs explicit rearming.
+attempt, including any fallback.
+
+## Health-based rearming for SISC
+
+Deploy `auto_rearm.py` with the matching controller and GPU recovery modules.
+For automatic rearming add `"auto_rearm": true` alongside `enabled`, `live_first`
+and `per_gpu` in the registered `switch_fence` section. Keep the existing
+identity, boot fence and service settings. The flag takes effect only on an
+enrollment that includes it. It cannot revive a previously spent attempt.
+
+1. Leave the attempt spent through hardware validation, workload restoration
+   and five continuous minutes of healthy readings on the same boot. Check
+   the survivor UUIDs, PCI addresses, link widths, recovery actions, vLLM
+   processes, SISC, Docker, recorder freshness, journal loss and prior fences.
+   A failed sample, a gap over 45 seconds, a new incident or a supervisor
+   or recorder restart starts the observation window again.
+2. Permit at most two automatic recovery starts in a rolling hour. Continue
+   checking health while waiting for the older start to expire. No reset or
+   workload pause is part of rearming.
+3. Under the maintenance lock, repeat service and container preflight,
+   PCI path and BAR checks, CUDA transfers, and kernel and telemetry checks.
+   Keep the spent control record in the attempt directory. Atomically issue
+   a fresh budget with the exact survivors and a new incident cutoff.
+   Evidence from before that cutoff cannot trigger another recovery.
+
+The timer only considers completed, validated recoveries with restored jobs.
+A failed recovery, an operator disarm, fewer than two active GPUs or a change
+of boot during observation cannot issue a new budget. Maintenance holds,
+registration changes and missing fences block rearming. Inspect
+`controller.py status` for `rearm_pending` and `rearm_reason`. After rearming,
+`auto_cycle`, `previous_budget_id`, `active_uuids` and `isolated_uuids` describe
+the new scope. Use `controller.py disarm` to cancel automatic rearming.
+
+The original `enrollment.json` stays intact. The boot gate uses its hash
+and physical identities to reapply the cumulative version 2 fence. Each
+subsequent recovery can add failed positions. It cannot remove an earlier
+fence. A lone survivor beside a disabled port is eligible for single-GPU
+recovery. A switch with no survivors stays excluded. After a reboot with
+a saved fence, review it before establishing a new baseline. Never roll
+back the boot gate to a version that cannot read an active fence.
 
 ## Single-connection recovery and the attempt budget
 
@@ -197,7 +237,7 @@ updates the boot enrollment while preserving `budget_id` and `attempt_used`.
 
 A failed check enters `boot_revalidation_pending` and can retry the read-only
 validation after five minutes. It does not reset hardware or stop jobs. An
-operator-disarmed or spent budget never re-arms itself. Quarantine/maintenance
+operator-disarmed or spent budget cannot be renewed by boot validation. Quarantine/maintenance
 holds and pending boot isolation still require their own operator review.
 
 A real upgrade reboot verified this path with eight GPUs: the new boot was
