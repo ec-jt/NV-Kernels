@@ -168,6 +168,12 @@ Register active DISC support timers or monitoring services separately in
 drop-in paths with their SHA-256 digests. A change blocks the managed pause.
 Stopped containers with no automatic restart during normal daemon operation
 stay stopped. Active GPU jobs still require explicit SISC ownership.
+A reviewed two-UUID assignment in `managed_pairs` must belong to one
+switch and match the SISC primary UUID label. If the separate CPU scheduler
+is present, pin its exact container ID, image and name in `cpu_scheduler`.
+It must be unprivileged, with no GPU bindings or Docker socket access.
+The controller keeps this CPU container running and checks its ID on restore.
+Enrollment probes use a process-local connection limit and target UUID.
 Enrollment retries a transient CUDA out-of-memory error twice, two seconds
 apart. Every GPU must complete the transfer. These checks issue no PCI reset.
 

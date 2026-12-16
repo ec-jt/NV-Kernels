@@ -59,6 +59,11 @@ def check_retained(spec, active, snapshot):
 
 def validate_branches(e):
     """A GPU beside a verified isolated port cannot authorize a switch reset."""
+    for pair in e['switch_fence'].get('managed_pairs', []):
+        require(per_gpu(e) and len(pair) == 2 and pair == sorted(set(pair))
+                and set(pair) <= set(e['gpus'])
+                and len({e['gpus'][u]['root_port'] for u in pair}) == 1,
+                'Invalid managed GPU pair')
     for root in {g['root_port'] for g in e['gpus'].values()}:
         group = [(u, g) for u, g in e['gpus'].items() if g['root_port'] == root]
         if len(group) != 1:

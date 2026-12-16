@@ -1,5 +1,10 @@
 
-import ctypes,json,sys
+import ctypes,json,os,sys
+# Only this short-lived probe gets the reduced connection pool.
+if len(sys.argv)==3:
+ assert sys.argv[2].startswith('GPU-') and ',' not in sys.argv[2]
+ os.environ.update(CUDA_VISIBLE_DEVICES=sys.argv[2],CUDA_MODULE_LOADING='LAZY',
+                   CUDA_DEVICE_MAX_CONNECTIONS='1',CUDA_DEVICE_MAX_COPY_CONNECTIONS='1')
 c=ctypes;lib=c.CDLL('libcuda.so.1')
 def ck(code):
  if code:raise RuntimeError('CUDA error '+str(code))

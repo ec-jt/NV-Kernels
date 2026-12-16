@@ -31,6 +31,9 @@ def project(base, offline, armed_at):
     e = copy.deepcopy(base)
     e['armed_at'] = armed_at
     e['offline'] = {u: e['gpus'].pop(u) for u in sorted(offline)}
+    if 'managed_pairs' in e['switch_fence']:
+        e['switch_fence']['managed_pairs'] = [p for p in e['switch_fence']['managed_pairs']
+                                               if set(p) <= set(e['gpus'])]
     for u, g in e['offline'].items():
         port = g['port']
         del e['ports'][port]
@@ -203,9 +206,9 @@ def final_check(c, e, result):
                 for x in containers if x['State']['Running'] and Executor.binding(x) != []),
             'Managed workload missing or unhealthy')
     w.resource_check(e['gpus'])
-    for g in e['gpus'].values():
+    for u, g in e['gpus'].items():
         transfer = json.loads(w.run(['python3', str(Path(__file__).with_name('roundtrip.py')),
-                                     g['bdf']], 45))
+                                     g['bdf'], u], 45))
         require(transfer['passed'] is True and transfer['bdf'] == g['bdf'], 'CUDA check failed')
     w.check_kernel_log_window()
     w.r['passed'] = True

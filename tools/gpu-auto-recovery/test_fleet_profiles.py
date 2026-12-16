@@ -95,3 +95,31 @@ class FleetProfiles(unittest.TestCase):
                  patch.object(controller.time, 'sleep'), self.assertRaises(RuntimeError):
                 controller.enrollment_transfer('test','bdf')
             self.assertEqual(cmd.call_count,count)
+
+    def test_managed_pair_needs_two_live_registered_uuids_and_owning_label(self):
+        job = self.job(1)
+        job['Config']['Env'] = ['NVIDIA_VISIBLE_DEVICES=GPU-1,GPU-2']
+        job['Config']['Labels']['sisc.uuid'] = 'GPU-1'
+        pair = ['GPU-1','GPU-2']
+        spec = {'managed_pairs':[pair]}
+        self.assertEqual(live.managed_devices([job],pair,spec=spec), set(pair))
+        for allowed, opts in [(['GPU-1'],spec),(pair,{}),(pair,{'managed_pairs':[['GPU-1','GPU-3']]})]:
+            with self.assertRaisesRegex(ValueError,'Unmanaged'):
+                live.managed_devices([job],allowed,spec=opts)
+        job['Config']['Labels']['sisc.uuid']='GPU-3'
+        with self.assertRaisesRegex(ValueError,'Unmanaged'):
+            live.managed_devices([job],pair,spec=spec)
+
+    def test_only_immutable_cpu_scheduler_is_kept(self):
+        decider = self.job(1)
+        decider.update(Name='/disc_node_decider_1', Image='immutable', Mounts=[])
+        decider['Config']['Env'] = []
+        decider['HostConfig'].update(Runtime='runc', RestartPolicy={'Name':'always'})
+        pin = {'cpu_scheduler':dict(id=decider['Id'], image='immutable', name=decider['Name'])}
+        self.assertEqual(live.managed_devices([decider], [],spec=pin),set())
+        for change in [dict(Id='other'),dict(Image='other'),
+                       dict(Mounts=[dict(Source='/run', Destination='/data')])]:
+            with patch.dict(decider,change),self.assertRaisesRegex(ValueError,'Unmanaged'):
+                live.managed_devices([decider],[],spec=pin)
+        with patch.dict(decider['Config'], Env=['DOCKER_HOST=local']),self.assertRaises(ValueError):
+            live.managed_devices([decider],[],spec=pin)

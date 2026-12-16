@@ -21,11 +21,11 @@ def command(args,timeout=40):
  p=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
  if p.returncode:raise RuntimeError(p.stderr or p.stdout)
  return p.stdout.strip()
-def enrollment_transfer(script,bdf):
+def enrollment_transfer(script,bdf,uuid=None):
  # A busy GPU can briefly lack memory for a second CUDA context. Repeat
  # only the read-only enrollment probe, never a hardware action.
  for attempt in range(3):
-  try:return command(['python3',str(script),bdf],45)
+  try:return command(['python3',str(script),bdf]+([uuid] if uuid else []),45)
   except RuntimeError as exc:
    if attempt==2 or not str(exc).rstrip().endswith('RuntimeError: CUDA error 2'):raise
    time.sleep(2)
@@ -111,7 +111,7 @@ def enrollment(new_attempt=False,after_boot=False):
    assert all(newbars[i][1]-newbars[i][0]>=oldbars[i][1]-oldbars[i][0] for i in (0,1)), 'GPU BAR capacity shrank after boot'
  probe.start_kernel_log_window()
  roundtrip=Path(__file__).with_name('roundtrip.py')
- for u,g in gpus.items():enrollment_transfer(roundtrip,g['bdf'])
+ for u,g in gpus.items():enrollment_transfer(roundtrip,g['bdf'],u)
  assert probe.gpu()=={u:{'bdf':g['bdf'],'action':'None','width':g['width']} for u,g in gpus.items()}
  probe.resource_check(gpus)
  probe.check_kernel_log_window()

@@ -17,7 +17,25 @@ DOCKER = ('docker.service', 'docker.socket')
 GROUPS = ('/system.slice/' + SISC, '/sisc.slice/' + SISC)
 
 
-def managed_devices(containers, allowed, offline=()):
+def cpu_scheduler(c, spec):
+    """Keep only a pinned, CPU-only decider without local Docker/GPU access."""
+    pin = spec.get('cpu_scheduler')
+    if not pin or pin.get('id') != c['Id']:
+        return False
+    h = c['HostConfig']
+    protected = [Path('/var/run/docker.sock'), Path('/run/docker.sock'), Path('/dev/nvidiactl')]
+    return (c['Name'] == pin['name'] and c['Name'].startswith('/disc_node_decider_')
+            and c['Image'] == pin['image'] and c['State']['Running'] and h['Runtime'] == 'runc'
+            and not h.get('Privileged') and not h.get('Devices') and not h.get('DeviceRequests')
+            and not h.get('AutoRemove') and h['RestartPolicy']['Name'] == 'always'
+            and not any(v.startswith(('DOCKER_HOST=', 'NVIDIA_VISIBLE_DEVICES='))
+                        for v in c['Config'].get('Env') or [])
+            and not any('docker.sock' in p or 'nvidia' in p or
+                        any(Path(p) in t.parents for t in protected)
+                        for mount in c.get('Mounts', []) for p in [mount['Source'], mount['Destination']]))
+
+
+def managed_devices(containers, allowed, offline=(), spec=None):
     used = set()
     for c in containers:
         # The daemon remains running. An inert container is never launched
@@ -28,11 +46,14 @@ def managed_devices(containers, allowed, offline=()):
             continue
         devices = Executor.binding(c)
         if devices == []:
-            require('decider' not in c['Name'], 'Unmanaged launcher')
+            require('decider' not in c['Name'] or cpu_scheduler(c, spec or {}), 'Unmanaged launcher')
             continue
         labels = c['Config'].get('Labels') or {}
-        require(devices and len(devices) == 1 and (devices[0] in allowed or
-                (not c['State']['Running'] and devices[0] in offline))
+        pair = (devices and len(devices) == 2 and len(set(devices)) == 2
+                and labels.get('sisc.uuid') == devices[0]
+                and sorted(devices) in (spec or {}).get('managed_pairs', []))
+        require(devices and (len(devices) == 1 or pair) and (set(devices) <= set(allowed) or
+                (not c['State']['Running'] and set(devices) <= set(offline)))
                 and labels.get('sisc') and str(labels.get('sisc.card', '')).isdigit()
                 and c['HostConfig']['RestartPolicy']['Name'] == 'no'
                 and not c['HostConfig'].get('AutoRemove'), 'Unmanaged GPU job')
@@ -105,7 +126,13 @@ def preflight(w, containers, services):
     require(not any(Path('/sys/module', m).exists() for m in ('nvidia_drm', 'nvidia_modeset')),
             'Display driver present')
     check_reset_support(e, w.plan)
-    w.r['managed_before'] = sorted(managed_devices(containers, e['gpus'], e.get('offline', ())))
+    spec = e['switch_fence']
+    w.r['managed_before'] = sorted(managed_devices(containers, e['gpus'], e.get('offline', ()), spec))
+    for c in containers:
+        if cpu_scheduler(c, spec):
+            require(Executor.binding(c) == [] and c['Id'] not in w.r['cpu_kept'],
+                    'Scheduler binding changed')
+            w.r['cpu_kept'].append(c['Id'])
     w.r['vllm_before'] = sorted(vllm_workers(w))
     w.save()
 
@@ -298,7 +325,7 @@ def restore(w):
         jobs = sorted(ids - set(r['cpu_kept']))
         containers = json.loads(w.run(['docker', 'inspect', *jobs], 30)) if jobs else []
         require({c['Id'] for c in containers} == set(jobs), 'Incomplete job inventory')
-        running = managed_devices(containers, expected)
+        running = managed_devices(containers, expected, spec=w.e.get('switch_fence', {}))
         ready = all(c['State'].get('Health', {}).get('Status') in (None, 'healthy')
                     for c in containers)
         elapsed = time.monotonic() - started
