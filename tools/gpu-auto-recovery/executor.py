@@ -170,6 +170,7 @@ class Executor:
  def preflight_workloads(self):
   self.phase('capturing')
   self.r['docker_running']=self.run(['systemctl','show','docker.service','-p','ActiveState','--value'])=='active'
+  if 'idle_guard' in self.e.get('switch_fence',{}):assert not self.r['docker_running'], 'Idle host changed role'
   ids=self.run(['docker','ps','-aq','--no-trunc']).splitlines() if self.r['docker_running'] else []
   cs=json.loads(self.run(['docker','inspect',*ids],90,False)) if ids else []
   running=self.run(['docker','ps','-q','--no-trunc']).splitlines() if self.r['docker_running'] else []
@@ -219,7 +220,10 @@ class Executor:
   self.run(['systemctl','daemon-reload'])
   for u,s in sorted(self.r['services'].items(),key=lambda x:0 if x[0].endswith(('.timer','.path')) else 1):
    if u not in ('docker.service','docker.socket') and s['ActiveState'] in ('active','activating'):self.run(['systemctl','stop',u],135 if u=='sisc-node.service' else 65)
-  if before_drain:
+  if before_drain and not self.r.get('docker_running',True):
+   from live_switch import verify_idle
+   verify_idle(self)
+  elif before_drain:
    # SISC may already have removed its own workers while stopping.
    current=set(self.run(['docker','ps','-q','--no-trunc']).splitlines())
    assert current<={c['id'] for c in self.r['containers'] if c['running']}, 'New containers during drain'

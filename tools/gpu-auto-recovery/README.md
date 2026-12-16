@@ -2,8 +2,8 @@
 
 This opt-in userspace controller accompanies the isolation-capable lab kernel.
 Installing a kernel alone does not arm recovery. Each authorization covers
-one attempt. By default an operator must authorize the next one. SISC hosts
-can opt into health-based rearming below. The controller never reboots.
+one attempt. By default an operator must authorize the next one. SISC hosts and
+verified idle hosts can opt into health-based rearming below. The controller never reboots.
 
 A root-owned `/etc/lab-gpu-recover/host.json` records `version: 1`, `host_uuid`,
 `expected_gpu_uuids`, `allow_managed_gpu_pause: true`, and the absolute
@@ -177,7 +177,7 @@ Enrollment probes use a process-local connection limit and target UUID.
 Enrollment retries a transient CUDA out-of-memory error twice, two seconds
 apart. Every GPU must complete the transfer. These checks issue no PCI reset.
 
-## Health-based rearming for SISC
+## Health-based rearming for SISC and idle hosts
 
 Deploy `auto_rearm.py` with the matching controller and GPU recovery modules.
 For automatic rearming add `"auto_rearm": true` alongside `enabled`, `live_first`
@@ -207,6 +207,15 @@ registration changes and missing fences block rearming. Inspect
 `controller.py status` for `rearm_pending` and `rearm_reason`. After rearming,
 `auto_cycle`, `previous_budget_id`, `active_uuids` and `isolated_uuids` describe
 the new scope. Use `controller.py disarm` to cancel automatic rearming.
+
+For a host deliberately kept idle, register `idle_guard` under `switch_fence`.
+Record the Docker service condition file as `drop_in`, its existing hold file
+as `marker`, and the current active or inactive Docker socket state as `socket`.
+Pin both file hashes in `pinned_files`. This profile requires Docker inactive,
+SISC absent, no native adapters and no GPU jobs. It checks these conditions
+before and during recovery, on restoration and throughout rearming. The idle
+path never calls the Docker CLI or starts a workload supervisor. A role change
+requires new enrollment. The same stability and rate limits apply.
 
 The original `enrollment.json` stays intact. The boot gate uses its hash
 and physical identities to reapply the cumulative version 2 fence. Each

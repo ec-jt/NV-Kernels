@@ -123,3 +123,70 @@ class FleetProfiles(unittest.TestCase):
                 live.managed_devices([decider],[],spec=pin)
         with patch.dict(decider['Config'], Env=['DOCKER_HOST=local']),self.assertRaises(ValueError):
             live.managed_devices([decider],[],spec=pin)
+
+    def test_idle_role_pins_hold_and_socket_rejects_new_work(self):
+        path = '/etc/systemd/system/docker.service.d/99-hold.conf'
+        marker = '/var/lib/hold'
+        guard = dict(drop_in=path, marker=marker, socket='active')
+        spec = dict(idle_guard=guard, per_gpu=True, live_first=True,
+                    pinned_files={path:'sha', marker:'sha'})
+        props = {'DropInPaths':path, 'LoadState':'not-found', 'docker.service':'inactive',
+                 'docker.socket':'active', 'pids':''}
+        w = Mock(e={'switch_fence':spec})
+        def run(args, *unused):
+            if args[0] == 'nvidia-smi':
+                return props['pids']
+            self.assertEqual(args[:2], ['systemctl', 'show'])
+            return props[args[2] if args[4] == 'ActiveState' else args[4]]
+        w.run.side_effect = run
+        with patch.object(sf, 'digest', return_value='sha') as digest, \
+             patch.object(live, 'read', return_value='[Unit]\nConditionPathExists=!' + marker):
+            live.verify_idle(w)
+            for change in [{'docker.socket':'inactive'}, {'docker.service':'active'},
+                           {'LoadState':'loaded'}, {'pids':'42'}, {'DropInPaths':''}]:
+                with patch.dict(props, change), self.assertRaises(ValueError):
+                    live.verify_idle(w)
+            props['docker.socket'] = guard['socket'] = 'inactive'
+            live.verify_idle(w)
+            digest.side_effect = lambda f: 'other' if f == marker else 'sha'
+            with self.assertRaisesRegex(ValueError, 'Changed Docker hold'):
+                live.verify_idle(w)
+
+    def test_idle_role_changed_before_inspection(self):
+        w = Mock(e={'switch_fence':{'idle_guard':{}}}, r={})
+        w.run.return_value = 'active'
+        with self.assertRaisesRegex(AssertionError, 'changed role'):
+            executor.Executor.preflight_workloads(w)
+        self.assertEqual(w.run.call_count, 1)
+        self.assertEqual(w.run.call_args.args[0][0], 'systemctl')
+
+    def test_idle_drain_never_calls_docker(self):
+        w = Mock(r={'docker_running':False}, native_jobs=None)
+        w.services.return_value = {}
+        w.preflight_workloads.return_value = []
+        with tempfile.TemporaryDirectory() as d, patch.object(executor, 'STATE', Path(d)), \
+             patch.object(executor, 'pci'), patch.object(executor, 'aer'), \
+             patch.object(live, 'verify_idle') as check:
+            executor.Executor.capture_and_drain(w, before_drain=Mock())
+            check.assert_called_once_with(w)
+            w.ensure_devices_idle.assert_called_once()
+            w.stop_containers.assert_not_called()
+            self.assertFalse(any(a.args[0][0]=='docker' for a in w.run.call_args_list))
+
+    def test_idle_restore_keeps_docker_and_sisc_down(self):
+        r = dict(docker_running=False, cpu_kept=[], managed_before=[], vllm_before=[],
+                 guards={}, services={'docker.socket':{'ActiveState':'active'},
+                                      'nvidia-cdi-refresh.service':{'ActiveState':'inactive'}},
+                 expected_after_recovery=['A'], survivors={'A':{}}, failed_uuids=['B'],
+                 live_recovered=False)
+        w = Mock(r=r, plan={'quarantine_gpu_uuids':['B']},
+                 e={'switch_fence':dict(idle_guard={}, per_gpu=True, live_first=True),
+                    'gpus':{'A':{}, 'B':{}}})
+        w.gpu.return_value = r['survivors']
+        with tempfile.TemporaryDirectory() as d, patch.object(live, 'STATE', Path(d)), \
+             patch.object(live, 'verify_idle') as check:
+            (Path(d)/'HOLD').write_text('One recovery attempt in progress; do not auto-rearm.\n')
+            live.restore(w)
+            self.assertEqual(check.call_count, 2)
+            w.run.assert_called_once_with(['systemctl', 'daemon-reload'])
+            self.assertEqual((r['managed_after'], r['vllm_after']), ([], []))

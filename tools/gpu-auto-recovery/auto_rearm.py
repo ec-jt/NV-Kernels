@@ -1,4 +1,4 @@
-"""Opt-in same-boot rearming for verified SISC recoveries.
+"""Opt-in same-boot rearming for verified SISC and idle host recoveries.
 
 The enrollment stays immutable. One atomic control record advances the active
 subset and the incident cutoff. A separate cumulative boot fence always uses
@@ -173,6 +173,11 @@ def sample(c, e, result):
             read('/proc/sys/kernel/random/boot_id') == e['boot'], 'Different host or boot')
     probe = HealthProbe(e, c.command)
     require(probe.gpu() == result['survivors'], 'Survivor inventory or health changed')
+    if live.idle_only(e):
+        live.verify_idle(probe)
+        probe.validate_isolations()
+        check_pins(e)
+        return telemetry(c, e) + ['idle']
     require(c.command(['systemctl', 'is-active', live.SISC]) == 'active', 'SISC inactive')
     require(set(result['vllm_after']) <= live.vllm_workers(probe) <= set(e['gpus']),
             'Worker inventory changed')

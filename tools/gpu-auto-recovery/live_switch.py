@@ -99,12 +99,45 @@ def auxiliary(w, name):
     return True
 
 
+def idle_only(e):
+    return 'idle_guard' in e.get('switch_fence', {})
+
+
+def verify_idle(w):
+    """A deliberately inactive Docker daemon must never be socket-activated."""
+    e = w.e
+    spec = e['switch_fence']
+    guard = spec['idle_guard']
+    path, marker = guard['drop_in'], guard['marker']
+    pins = spec['pinned_files']
+    require(sf.per_gpu(e) and not e.get('native_units') and not e.get('native_job_adapters')
+            and not spec.get('cpu_scheduler') and not spec.get('managed_pairs'),
+            'Idle profile has a workload manager')
+    require(path.startswith('/etc/systemd/system/docker.service.d/') and marker.startswith('/var/lib/')
+            and all(sf.digest(f) == pins[f] for f in (path, marker))
+            and read(path) == '[Unit]\nConditionPathExists=!' + marker, 'Changed Docker hold')
+    def prop(name, field):
+        return w.run(['systemctl', 'show', name, '-p', field, '--value'])
+    require(path in prop('docker.service', 'DropInPaths').split()
+            and prop('docker.service', 'ActiveState') == 'inactive'
+            and prop('docker.socket', 'ActiveState') == guard['socket'] in ('inactive', 'active')
+            and prop(SISC, 'LoadState') == 'not-found', 'Idle host changed role')
+    require(not w.run(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader'], 30),
+            'Idle host has GPU work')
+
+
 def preflight(w, containers, services):
     e = w.e
-    require([u['unit'] for u in e['native_units']] == [SISC] and not e.get('native_job_adapters')
-            and w.r['native_units'].get(SISC) in GROUPS, 'Expected one managed SISC unit')
-    require(all(services.get(name, {}).get('ActiveState') == 'active'
-                for name in (SISC, 'docker.service', 'lab-pcie-watch.service')), 'Inactive supervisor')
+    if idle_only(e):
+        verify_idle(w)
+        require(not containers and not w.r['docker_running']
+                and services['lab-pcie-watch.service']['ActiveState'] == 'active',
+                'Idle preflight failed')
+    else:
+        require([u['unit'] for u in e['native_units']] == [SISC] and not e.get('native_job_adapters')
+                and w.r['native_units'].get(SISC) in GROUPS, 'Expected one managed SISC unit')
+        require(all(services.get(name, {}).get('ActiveState') == 'active'
+                    for name in (SISC, 'docker.service', 'lab-pcie-watch.service')), 'Inactive supervisor')
     for name, s in services.items():
         require(s['ActiveState'] in ('active', 'inactive', 'failed'), 'Unstable service: ' + name)
         if s['ActiveState'] == 'active':
@@ -113,15 +146,16 @@ def preflight(w, containers, services):
                     'Unexpected launcher: ' + name)
         require(not (Path('/etc/systemd/system') / (name + '.d') /
                      '98-lab-gpu-recover.conf').exists(), 'Existing workload guard')
-    unit = e['native_units'][0]
-    props = dict(line.split('=', 1) for line in w.run(
-        ['systemctl', 'show', SISC, '-p', 'MainPID', '-p', 'DropInPaths']).splitlines())
-    exe = Path('/proc') / str(int(props['MainPID'])) / 'exe'
-    require(exe.resolve() == Path(unit['executable']).resolve() and
-            sf.digest(exe) == unit['executable_sha256'], 'Running SISC executable changed')
-    pins = e['switch_fence'].get('sisc_dropins', {})
-    require(set(props['DropInPaths'].split()) == set(pins) and
-            all(sf.digest(p) == v for p, v in pins.items()), 'SISC overrides changed')
+    if not idle_only(e):
+        unit = e['native_units'][0]
+        props = dict(line.split('=', 1) for line in w.run(
+            ['systemctl', 'show', SISC, '-p', 'MainPID', '-p', 'DropInPaths']).splitlines())
+        exe = Path('/proc') / str(int(props['MainPID'])) / 'exe'
+        require(exe.resolve() == Path(unit['executable']).resolve() and
+                sf.digest(exe) == unit['executable_sha256'], 'Running SISC executable changed')
+        pins = e['switch_fence'].get('sisc_dropins', {})
+        require(set(props['DropInPaths'].split()) == set(pins) and
+                all(sf.digest(p) == v for p, v in pins.items()), 'SISC overrides changed')
     require(sf.digest(e['peer_check']) == e['peer_sha256'], 'Peer checker changed')
     require(not any(Path('/sys/module', m).exists() for m in ('nvidia_drm', 'nvidia_modeset')),
             'Display driver present')
@@ -287,8 +321,14 @@ def restore(w):
                              else set(w.plan['expected_survivors'])), 'Unexpected admission set')
     require(set(r['survivors']) == expected and w.gpu() == r['survivors'],
             'Unvalidated survivor set')
-    require(set(w.run(['docker', 'ps', '-q', '--no-trunc']).splitlines()) == set(r['cpu_kept']),
-            'Unexpected workload before admission')
+    idle = idle_only(w.e)
+    if idle:
+        verify_idle(w)
+        require(not r['docker_running'] and not r['cpu_kept'] and not r['managed_before']
+                and not r['vllm_before'], 'Unexpected idle workload')
+    else:
+        require(set(w.run(['docker', 'ps', '-q', '--no-trunc']).splitlines()) == set(r['cpu_kept']),
+                'Unexpected workload before admission')
     w.phase('restoring_switch_workloads')
     # Keep HOLD effective through validation. The marker is exclusively ours.
     hold = STATE / 'HOLD'
@@ -306,12 +346,18 @@ def restore(w):
     active = [u for u, s in r['services'].items() if s['ActiveState'] == 'active'
               and u not in DOCKER + (SISC,)]
     for u in ('nvidia-persistenced.service', 'nvidia-cdi-refresh.service'):
-        if u in active or (u == 'nvidia-cdi-refresh.service' and u in r['services']):
+        if u in active or (not idle and u == 'nvidia-cdi-refresh.service' and u in r['services']):
             w.run(['systemctl', 'start', u], 90)
             if u in active:
                 active.remove(u)
-    for u in active + [SISC]:
+    for u in active + ([] if idle else [SISC]):
         w.run(['systemctl', 'start', u], 120)
+    if idle:
+        verify_idle(w)
+        require(w.gpu() == r['survivors'], 'GPU changed after idle restoration')
+        r.update(managed_after=[], vllm_after=[])
+        w.check_kernel_log_window()
+        return
     # Never start stale container IDs alongside the supervisor. Require the
     # previously busy surviving GPUs to have running, UUID-bound jobs again.
     wanted = expected & set(r['managed_before'])
