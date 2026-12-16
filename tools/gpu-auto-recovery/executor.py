@@ -75,7 +75,10 @@ class Executor:
   value=self.run(['nvidia-smi','--query-gpu=uuid,pci.bus_id,gpu_recovery_action,pcie.link.width.current','--format=csv,noheader,nounits'],30)
   g={}
   for line in value.splitlines():
-   u,b,a,w=map(str.strip,line.split(','));g[u]={'bdf':b[-12:].lower(),'action':a,'width':int(w)}
+   u,b,a,w=map(str.strip,line.split(','))
+   assert u not in g,'Duplicate NVIDIA UUID'
+   if w in ('N/A','[N/A]') and a in ('Reset','Reboot'):w='0'
+   g[u]={'bdf':b[-12:].lower(),'action':a,'width':int(w)}
   return g
  def resource_check(self,gpus):
   allocations=[]

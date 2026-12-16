@@ -36,7 +36,7 @@ SHA-256. Retained devices must be absent or unbound with driver override
 A single active GPU on an otherwise complete switch can serve alongside
 a verified empty, link-disabled sibling in `isolated_connections`. Pin the
 disabled port's `port`, `path` and original `gpu_uuid`. That branch is
-ineligible for reset or pair selection. The survivor must still pass all
+ineligible for a whole-switch reset or pair selection. The survivor must still pass all
 checks, including after recovery of another switch. Runtime link disable
 expires on reboot. Boot revalidation requires the enrolled topology and
 the matching kernel isolation policy before another attempt can run.
@@ -49,7 +49,7 @@ the seven-GPU set for that boot only. It does not bind devices or change
 the external boot fence. On the next boot it validates the original six
 and both fences before using any unspent authorization.
 
-The recorder must report exactly both members of one enrolled branch
+In the default pair mode the recorder must report both members of one branch
 missing on the current boot. The controller correlates the fatal source,
 bridge routing loss, management I/O failure, Xids or subtree disappearance.
 Xids alone, a failed inventory query, corrected errors, narrow links,
@@ -104,6 +104,54 @@ resetting hardware. A driver requesting recovery can leave that mode in
 `switch_fenced_review_required`. A refusal before drain or a partial
 fence requires inspection of `switch_fence_refused` and the saved marker.
 Hosts without `switch_fence` retain the single-connection policy below.
+
+## Automatic recovery of individual SISC GPUs
+
+To keep a healthy GPU after a partial switch recovery and cover single-GPU
+failures, install `gpu_recovery.py` alongside the matching controller, executor,
+switch fence and live switch modules. Add `"per_gpu": true` to the existing
+`switch_fence` section with `enabled` and `live_first` both true. Keep all
+existing pins, fences and service registrations. Include the host's active
+Switchtec polling timers in `recorder_units`. Revalidate the enrollment before
+arming. Every enrolled GPU port must support a subordinate reset.
+
+Selection uses the recorded UUID, PCI address and topology for each position.
+The same age, telemetry, maintenance lock and managed workload checks apply.
+
+- One missing UUID requires a matching report of NVML loss, device
+  disappearance, Xid 79 or downstream fatal source. If the endpoint still
+  responds, reload the driver. For an unreachable endpoint, reset only its
+  downstream bus once and rescan only if the link and bus numbers check out.
+  This also covers the sole active GPU beside a verified isolated port.
+- A single visible GPU requesting `Reset` or `Reboot` needs a matching fresh
+  recorder event and a persistent, unique live request. Try a driver reload.
+  Neither request authorizes a host reboot.
+- For two missing GPUs on one enrolled switch, the pair evidence above or
+  explicit disappearance reports for both can select the branch. Verify
+  that both endpoints remain unreachable. A responding downstream bridge
+  is allowed if its configuration is valid. Try one whole-switch reset.
+
+If the switch returns with just one working GPU, keep that GPU and fence
+the failed position. A dead switch costs both GPUs. An endpoint missing from
+the driver or still requesting recovery can be isolated after a reload.
+There is no second hardware reset. Save the exact failed positions in
+`switch-fence.json` before isolation. Disable a single failed GPU's verified
+downstream link for this boot. The boot gate pins the saved positions before
+workloads start. Existing external boot fences still apply independently.
+
+A shared driver reload pauses managed GPU workloads across the node. Admit
+only the exact surviving UUIDs after the hardware, CUDA, peer and kernel
+checks above. Verify SISC and the returning workers. The control record
+lists `active_uuids` and `isolated_uuids`. A successful single recovery
+reports `gpu_recovered_validated`. A reduced set reports
+`gpu_isolation_validated`. A complete switch recovery reports
+`switch_recovered_validated`.
+
+Unreliable inventory, losses across multiple switches, corrected errors
+alone or a slow link alone cannot select an automatic reset. An unexpected
+device, fault outside the selected scope or failed validation after the drain
+keeps workloads held for review. The single authorization covers the full
+attempt, including any fallback. A second incident needs explicit rearming.
 
 ## Single-connection recovery and the attempt budget
 

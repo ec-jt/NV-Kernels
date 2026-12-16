@@ -59,6 +59,10 @@ def enrollment(new_attempt=False,after_boot=False):
   import switch_fence as sf
   assert config['switch_fence'].get('enabled') is True, 'Invalid switch fence mode'
   assert isinstance(config['switch_fence'].get('live_first',False),bool), 'Invalid live recovery mode'
+  assert isinstance(config['switch_fence'].get('per_gpu',False),bool), 'Invalid GPU recovery mode'
+  if config['switch_fence'].get('per_gpu'):
+   assert config['switch_fence'].get('live_first') is True
+   import gpu_recovery  # Verify the deployed module before arming.
   assert not (STATE/'QUARANTINE').exists(), 'Review previous GPU quarantine first'
   assert not sf.MARKER.exists(), 'Review the persistent switch fence before changing enrollment'
   e['switch_fence']={**config['switch_fence'],'config_sha256':sf.digest(CONFIG)}
@@ -146,7 +150,11 @@ def perform_switch(e,plan,incident):
    sf.execute(worker,recheck,consume,STATE/'enrollment.json')
    assert worker.r['passed']
    state='switch_recovered_validated' if worker.r.get('live_recovered') else 'switch_fenced_validated'
-   current.update(state=state,finished=time.time())
+   if worker.r.get('failed_uuids'):
+    state='gpu_isolation_validated'
+   elif plan['action']=='recover_gpu':state='gpu_recovered_validated'
+   current.update(state=state,finished=time.time(),active_uuids=sorted(worker.r.get('survivors',{})),
+                  isolated_uuids=worker.r.get('failed_uuids',[]))
   except Exception as exc:
    worker.r['error']=str(exc)[:500]
    if worker.r.get('drain_started'):
@@ -189,7 +197,7 @@ def tick():
  plan=decide(e,incident,heartbeat,time.time())
  atomic(STATE/'latest-plan.json',plan)
  if e.get('switch_fence'):
-  if plan['action'] in ('recover_switch','fence_switch'):perform_switch(e,plan,incident)
+  if plan['action'] in ('recover_gpu','recover_switch','fence_switch'):perform_switch(e,plan,incident)
   elif plan['action']=='hold':print('Switch fencing blocked: '+plan['reason'],flush=True)
   return
  if plan['action']=='isolate_recover':perform(e,plan)

@@ -41,6 +41,20 @@ def vllm_workers(w):
             if row.partition(',')[2].strip().startswith('VLLM::Worker')}
 
 
+def check_reset_support(e, plan):
+    # Enroll only capable ports. At fault time the failed switch may have
+    # disappeared from sysfs, leaving only its parent available for reset.
+    roots = {g['root_port'] for g in e['gpus'].values()}
+    if sf.per_gpu(e) and plan['action'] == 'recover_switch':
+        ports = {plan['root_port']}
+    elif sf.per_gpu(e) and plan['action'] == 'recover_gpu':
+        ports = set(plan['ports'])
+    else:
+        ports = roots | set(e['ports']) if sf.per_gpu(e) else roots
+    for b in ports:
+        require((ROOT / b / 'reset_subordinate').is_file(), 'No subordinate reset on ' + b)
+
+
 def preflight(w, containers, services):
     e = w.e
     require([u['unit'] for u in e['native_units']] == [SISC] and not e.get('native_job_adapters')
@@ -66,8 +80,7 @@ def preflight(w, containers, services):
     require(sf.digest(e['peer_check']) == e['peer_sha256'], 'Peer checker changed')
     require(not any(Path('/sys/module', m).exists() for m in ('nvidia_drm', 'nvidia_modeset')),
             'Display driver present')
-    for root in {g['root_port'] for g in e['gpus'].values()}:
-        require((ROOT / root / 'reset_subordinate').is_file(), 'No subordinate reset')
+    check_reset_support(e, w.plan)
     w.r['managed_before'] = sorted(managed_devices(containers, e['gpus']))
     w.r['vllm_before'] = sorted(vllm_workers(w))
     w.save()
@@ -86,8 +99,14 @@ def checked_tree(w, *, unloaded=False):
             'Invalid root or changed allocation')
     allowed = {b for b, row in e['pci'].items() if '/' + root + '/' in row['path']}
     before = w.r['pci_before']
-    require(set(before) - allowed == set(now) - allowed, 'Outside-branch PCI population changed')
-    for b in set(now) - allowed:
+    if p['action'] == 'recover_gpu':
+        # Keep the other endpoint, both ports and the switch allocation fixed.
+        bdf = p['quarantine_gpu_bdfs'][0]
+        mutable = {bdf, bdf[:-1] + '1'}
+    else:
+        mutable = allowed
+    require(set(before) - mutable == set(now) - mutable, 'Outside-branch PCI population changed')
+    for b in set(now) - mutable:
         require(all(now[b][k] == before[b][k] for k in sf.PCI_FIELDS + ('resource',)),
                 'Outside-branch allocation changed: ' + b)
     for b in allowed & set(now):
@@ -112,8 +131,7 @@ def rebuild(w):
     require(not w.r.get('branch_reset_count'), 'Reset already attempted')
     w.phase('rebuilding_switch')
     checked_tree(w, unloaded=True)
-    require(all(sf.unreachable(b) for b in p['ports'] + p['quarantine_gpu_bdfs']),
-            'Switch started responding during drain')
+    sf.confirm_pair(w, p)
     w.r['hardware_recovery_started'] = True
     w.save()
     for b in (p['upstream'], p['management']):
@@ -158,6 +176,9 @@ def recover_hardware(w, enrollment):
     w.start_kernel_log_window()
     checked_tree(w)
     block = w.unload_driver()
+    if sf.per_gpu(w.e):
+        from gpu_recovery import recover_devices
+        return recover_devices(w, enrollment, block)
     complete = rebuild(w)
     if complete:
         w.load_driver(block)
@@ -205,8 +226,14 @@ def restore(w):
     r = w.r
     w.identity()
     expected = set(r['expected_after_recovery'])
-    require(expected == (set(w.e['gpus']) if r['live_recovered']
-                         else set(w.plan['expected_survivors'])), 'Unexpected admission set')
+    if sf.per_gpu(w.e):
+        failed = set(r['failed_uuids'])
+        require(failed <= set(w.plan['quarantine_gpu_uuids']) and
+                expected == set(w.e['gpus']) - failed and
+                r['live_recovered'] == (not failed), 'Unexpected admission set')
+    else:
+        require(expected == (set(w.e['gpus']) if r['live_recovered']
+                             else set(w.plan['expected_survivors'])), 'Unexpected admission set')
     require(set(r['survivors']) == expected and w.gpu() == r['survivors'],
             'Unvalidated survivor set')
     require(set(w.run(['docker', 'ps', '-q', '--no-trunc']).splitlines()) == set(r['cpu_kept']),
@@ -286,4 +313,9 @@ def recover(w, recheck, consume, enrollment):
                     w.r.setdefault('recorder_errors', {})[unit] = str(exc)[:300]
         raise
     w.r['passed'] = True
-    w.phase('switch_recovered_validated' if w.r['live_recovered'] else 'switch_fenced_validated')
+    if w.r.get('failed_uuids'):
+        w.phase('gpu_isolation_validated')
+    elif w.plan['action'] == 'recover_gpu':
+        w.phase('gpu_recovered_validated')
+    else:
+        w.phase('switch_recovered_validated' if w.r['live_recovered'] else 'switch_fenced_validated')

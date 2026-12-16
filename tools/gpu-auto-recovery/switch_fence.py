@@ -1,4 +1,4 @@
-"""Opt-in SISC recovery. Fence only a proven, inaccessible GPU pair.
+"""Opt-in SISC recovery for proven switch and GPU faults.
 
 The enrolled tree is the authority for membership. An incident can select a
 tree, never supply a PCI write address. Only live_first permits a managed drain.
@@ -58,7 +58,7 @@ def check_retained(spec, active, snapshot):
 
 
 def validate_branches(e):
-    """A GPU beside a verified isolated port may serve, never select a reset."""
+    """A GPU beside a verified isolated port cannot authorize a switch reset."""
     for root in {g['root_port'] for g in e['gpus'].values()}:
         group = [(u, g) for u, g in e['gpus'].items() if g['root_port'] == root]
         if len(group) != 1:
@@ -136,6 +136,29 @@ def branch(e, root):
                 attempt_limit=1, allow_automatic_reboot=False)
 
 
+def per_gpu(e):
+    spec = e.get('switch_fence', {})
+    return spec.get('live_first') is True and spec.get('per_gpu') is True
+
+
+def single_plan(e, uuid, fault):
+    """Only the enrolled downstream port may be reset for a single GPU."""
+    require(per_gpu(e) and fault in ('missing', 'Reset', 'Reboot'), 'No single GPU permission')
+    validate_branches(e)
+    g = e['gpus'][uuid]
+    port, bdf, root = g['port'], g['bdf'], g['root_port']
+    p = e['ports'][port]
+    require(len(e['gpus']) > 1 and p['gpu_uuid'] == uuid and p['baseline_link_width'] > 0
+            and all(BDF.fullmatch(b) for b in (bdf, port, root, p['upstream'], p['management'])),
+            'Invalid GPU mapping')
+    require(e['pci'][bdf]['path'] == e['pci'][port]['path'] + '/' + bdf,
+            'GPU is not under registered port')
+    return dict(action='recover_gpu', fault=fault, root_port=root, upstream=p['upstream'],
+                management=p['management'], ports=[port], quarantine_gpu_bdfs=[bdf],
+                quarantine_gpu_uuids=[uuid], expected_survivors=sorted(set(e['gpus']) - {uuid}),
+                attempt_limit=1, allow_automatic_reboot=False)
+
+
 def select(e, incident, now):
     """Called after policy's host, boot, heartbeat, budget and age checks."""
     def skip(reason):
@@ -146,19 +169,29 @@ def select(e, incident, now):
         return skip('No reliable automatic GPU snapshot')
     visible = snap.get('gpus', {})
     lost = set(e['gpus']) - set(visible)
-    if len(lost) != 2 or set(visible) - set(e['gpus']):
-        return skip('No exact two-GPU loss')
+    if not visible or set(visible) - set(e['gpus']):
+        return skip('Unverified GPU inventory')
     if any(g.get('bdf') != e['gpus'][u]['bdf'] for u, g in visible.items()):
         return skip('Survivor identity changed')
-    roots = {e['gpus'][u]['root_port'] for u in lost}
-    if len(roots) != 1:
-        return skip('Loss spans different roots')
+    requested = {u: g['recovery_action'] for u, g in visible.items()
+                 if g.get('recovery_action') in ('Reset', 'Reboot')}
+    single = per_gpu(e) and (len(lost) == 1 or (not lost and len(requested) == 1))
     try:
-        plan = branch(e, roots.pop())
+        if single:
+            uuid = next(iter(lost or requested))
+            fault = 'missing' if lost else requested[uuid]
+            plan = single_plan(e, uuid, fault)
+        elif len(lost) == 2:
+            roots = {e['gpus'][u]['root_port'] for u in lost}
+            if len(roots) != 1:
+                return skip('Loss spans different roots')
+            plan = branch(e, roots.pop())
+            if set(plan['quarantine_gpu_uuids']) != lost:
+                return skip('Loss does not match enrolled pair')
+        else:
+            return skip('No unambiguous enrolled GPU fault')
     except (KeyError, ValueError) as exc:
         return skip(str(exc))
-    if set(plan['quarantine_gpu_uuids']) != lost:
-        return skip('Loss does not match enrolled pair')
     stamp = incident['captured_at']
     up, mgmt = plan['upstream'], plan['management']
     targets = set(plan['quarantine_gpu_bdfs'])
@@ -167,6 +200,7 @@ def select(e, incident, now):
     vanished = set()
     sources = set()
     xids = set()
+    reports = set()
     for v in incident.get('trigger', []) + incident.get('recent_events', []):
         if str(v.get('boot', '')).replace('-', '') != e['boot'].replace('-', ''):
             continue
@@ -183,6 +217,11 @@ def select(e, incident, now):
                 sources.add(m[2].lower())
             for b in XID.findall(msg):
                 xids.add(b.lower() + '.0')
+        elif v.get('kind') in ('gpu_missing_from_nvml', 'gpu_recovery_requested'):
+            u = v.get('uuid')
+            if u not in e['gpus'] or e['gpus'][u]['bdf'] != v.get('bdf'):
+                return skip('Conflicting GPU report')
+            reports.add((u, 'missing' if v['kind'] == 'gpu_missing_from_nvml' else v.get('action')))
         elif v.get('kind') == 'device_disappeared':
             vanished.add(v['bdf'])
         elif (v.get('kind') == 'bridge_bus_numbers_changed'
@@ -192,11 +231,25 @@ def select(e, incident, now):
     disappeared = {up, mgmt} | targets | set(plan['ports'])
     if sources - ({up, mgmt, root} | set(plan['ports'])) or xids - targets:
         return skip('Conflicting fault source')
-    if vanished - {b for b, row in e['pci'].items() if '/' + root + '/' in row['path']}:
+    if (vanished | lost_paths) - {b for b, row in e['pci'].items() if '/' + root + '/' in row['path']}:
         return skip('Another PCI path disappeared')
+    if any(a == 'missing' and u not in lost for u, a in reports):
+        return skip('Conflicting GPU loss')
+    if single:
+        bdf, port = plan['quarantine_gpu_bdfs'][0], plan['ports'][0]
+        if sources - {port} or lost_paths or vanished - {bdf, bdf[:-1] + '1'}:
+            return skip('Fault extends beyond the selected port')
+        if fault == 'missing':
+            if not (xids or sources or bdf in vanished or (uuid, fault) in reports):
+                return skip('Missing GPU without corroboration')
+        elif (uuid, fault) not in reports or any(u != uuid for u, _ in reports):
+            return skip('Uncorroborated or ambiguous recovery action')
+        return plan
     status = incident.get('switch_status_after', {}).get(mgmt, {}).get('status', {})
     mailbox_lost = status.get('rc') == 1 and 'Input/output error' in status.get('err', '')
-    if not (disappeared <= vanished or
+    endpoints = per_gpu(e) and all(
+        e['gpus'][u]['bdf'] in vanished or (u, 'missing') in reports for u in lost)
+    if not (disappeared <= vanished or endpoints or
             (sources and (topology_lost or (mailbox_lost and xids == targets))) or
             (topology_lost and mailbox_lost)):
         return skip('No corroborated switch loss')
@@ -205,7 +258,9 @@ def select(e, incident, now):
 
 def check_tree(e, plan, snapshot):
     root = plan['root_port']
-    require(branch(e, root) == plan, 'Plan differs from verified enrollment')
+    expected = (single_plan(e, plan['quarantine_gpu_uuids'][0], plan['fault'])
+                if plan['action'] == 'recover_gpu' else branch(e, root))
+    require(expected == plan, 'Plan differs from verified enrollment')
     require(root in snapshot, 'Root port missing')
     for b, row in snapshot.items():
         if (b == root or '/' + root + '/' in row['path'] or
@@ -235,21 +290,55 @@ def confirm(worker, plan):
     snapshot = pci()
     check_retained(e['switch_fence'], e['gpus'], snapshot)
     check_tree(e, plan, snapshot)
+    if per_gpu(e):
+        require(all(b not in snapshot or read(ROOT / b / 'driver_override') in ('', '(null)')
+                    for b in plan['quarantine_gpu_bdfs']), 'Target under operator override')
     gpus = worker.gpu()
-    require(set(gpus) == set(plan['expected_survivors']) and
-            all(g['bdf'] == e['gpus'][u]['bdf'] for u, g in gpus.items()),
-            'Live UUIDs differ from incident')
-    require(all(unreachable(b) for b in plan['ports'] + plan['quarantine_gpu_bdfs']),
-            'Both ports and both endpoints must remain inaccessible')
+    single = plan['action'] == 'recover_gpu'
+    expected = set(e['gpus'] if single and plan['fault'] != 'missing' else plan['expected_survivors'])
+    require(set(gpus) == expected and all(g['bdf'] == e['gpus'][u]['bdf']
+                                          for u, g in gpus.items()), 'Live UUIDs differ from incident')
+    if single:
+        uuid = plan['quarantine_gpu_uuids'][0]
+        bdf, port = plan['quarantine_gpu_bdfs'][0], plan['ports'][0]
+        require(all(worker.config_valid(b) for b in (plan['root_port'], plan['upstream'],
+                                                     plan['management'], port)),
+                'Upstream fault cannot authorize an endpoint reset')
+        require((worker.reg(port, '02') >> 4) & 15 == 6 and not worker.reg(port, '10') & 0x10,
+                'Expected an enabled downstream port')
+        if plan['fault'] == 'missing':
+            if unreachable(bdf):
+                require((ROOT / port / 'reset_subordinate').is_file(),
+                        'No downstream reset available')
+            else:
+                require(worker.config_valid(bdf) and snapshot[bdf]['driver'] in (None, 'nvidia')
+                        and read(ROOT / bdf / 'driver_override') in ('', '(null)'),
+                        'Indeterminate or operator-fenced device')
+        else:
+            require(gpus[uuid]['action'] == plan['fault'] and worker.config_valid(bdf)
+                    and all(gpus[u]['action'] == 'None' for u in expected - {uuid}),
+                    'GPU recovery request cleared or spread')
+    else:
+        confirm_pair(worker, plan)
     return gpus
 
 
-def apply_pair(e, plan, boot=False):
-    """Write both overrides before unbinding either inaccessible endpoint."""
+def confirm_pair(worker, plan):
+    require(all(unreachable(b) for b in plan['quarantine_gpu_bdfs']),
+            'Both endpoints must remain inaccessible')
+    require(all(unreachable(b) or (per_gpu(worker.e) and worker.config_valid(b))
+                for b in plan['ports']), 'Indeterminate downstream port state')
+
+
+def apply_pair(e, plan, boot=False, *, targets=None):
+    """Pin every selected position before unbinding any selected endpoint."""
+    if targets is None:
+        targets = plan['quarantine_gpu_bdfs']
+    require(targets and set(targets) <= set(plan['quarantine_gpu_bdfs']), 'Fence outside plan')
     for phase in ('pin', 'unbind', 'verify'):
         snapshot = pci()
         check_tree(e, plan, snapshot)
-        for b in plan['quarantine_gpu_bdfs']:
+        for b in targets:
             p = ROOT / b
             if b not in snapshot:
                 require(not p.exists(), 'Endpoint reappeared mid-fence')
@@ -293,19 +382,35 @@ def boot_gate(enrollment):
                                          '--value', unit], text=True, timeout=8).strip()
         require(state in ('inactive', 'failed'), 'Workloads already started')
     check_files(e['switch_fence'])
-    apply_pair(e, m['plan'], boot=True)
+    if 'targets' in m:
+        apply_pair(e, m['plan'], boot=True, targets=m['targets'])
+    else:
+        apply_pair(e, m['plan'], boot=True)
 
 
-def persist_pair(worker, enrollment, *, drained=False):
+def persist_pair(worker, enrollment, *, drained=False, targets=None):
     e, plan = worker.e, worker.plan
-    require(not MARKER.exists(), 'Existing switch fence needs review')
     require(json.loads(enrollment.read_text()) == e, 'Enrollment changed')
-    # A partial rescan may have brought back only one endpoint. Pin it too,
-    # but only while the driver is down, or during the pre-workload boot gate.
-    atomic(MARKER, dict(host_uuid=e['host_uuid'], boot=e['boot'], plan=plan,
-                        enrollment_sha256=digest(enrollment), attempt=str(worker.w)))
+    # The original policy fences the pair. Per-GPU recovery can reduce
+    # that scope after a partial return, only with the driver down.
+    record = dict(host_uuid=e['host_uuid'], boot=e['boot'], plan=plan,
+                  enrollment_sha256=digest(enrollment), attempt=str(worker.w))
+    if targets is not None:
+        require(drained and per_gpu(e) and targets and set(targets) <= set(plan['quarantine_gpu_bdfs']),
+                'Unexpected fence scope')
+        record['targets'] = sorted(targets)
+    if MARKER.exists():
+        prior = json.loads(MARKER.read_text())
+        old_targets = prior.pop('targets', [])
+        require(targets and old_targets and set(old_targets) < set(targets) and
+                prior == {k: v for k, v in record.items() if k != 'targets'},
+                'Existing switch fence needs review')
+    atomic(MARKER, record)
     worker.phase('fencing_switch')
-    apply_pair(e, plan, boot=drained)
+    if targets is None:
+        apply_pair(e, plan, boot=drained)
+    else:
+        apply_pair(e, plan, boot=True, targets=targets)
     worker.r['fenced'] = True
 
 
@@ -319,7 +424,7 @@ def execute(worker, recheck, consume, enrollment):
     time.sleep(2)
     confirm(worker, plan)
     recheck()
-    if plan['action'] == 'recover_switch':
+    if plan['action'] in ('recover_switch', 'recover_gpu'):
         from live_switch import recover
         return recover(worker, recheck, consume, enrollment)
     consume(worker)
