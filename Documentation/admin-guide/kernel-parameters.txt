@@ -3447,6 +3447,16 @@ Kernel parameters
 			entire policy. Does not enable software hotplug or
 			automatic GPU teardown. See SWITCHTEC-GEN3-RECOVERY.md.
 
+	lab_nvme_gen3_early= [PCI] G292-Z20-00 / MZ22-G20-00 data NVMe links.
+			Set to 1 for a one-time Gen3 ceiling during the first
+			PCI scan. Default off. Repeated options disable it.
+			Only AMD 1022:1483 Root Ports 0000:40:03.1 through .4
+			with one idle, unbound 1d97:1602 NVMe endpoint on a
+			stable x4 link qualify. Preserve a lower target. A link
+			above Gen3 can be retrained once. No rescan, reset or
+			AER suppression. Independent of the lab_nvme_gen3=1
+			initramfs helper. Firmware link training happens first.
+
 	lab_switchtec_gen3= [PCI] Experimental Switchtec shared uplink speed cap.
 			Format: dddd:bb:ss.f[,dddd:bb:ss.f...], maximum 16.
 			Select 11f8:4052 PCIe upstream bridge BDFs (not their

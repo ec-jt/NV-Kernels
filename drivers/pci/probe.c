@@ -3114,6 +3114,8 @@ static unsigned int pci_scan_child_bus_extend(struct pci_bus *bus,
 	 * all PCI-to-PCI bridges on this bus.
 	 */
 	if (!bus->is_added) {
+		/* Check the entire child list before touching a dedicated NVMe link. */
+		pci_lab_nvme_gen3_early(bus);
 		dev_dbg(&bus->dev, "fixups for bus\n");
 		pcibios_fixup_bus(bus);
 		bus->is_added = 1;
