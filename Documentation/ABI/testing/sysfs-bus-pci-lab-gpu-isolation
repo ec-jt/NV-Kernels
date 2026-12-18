@@ -1,0 +1,23 @@
+What:		/sys/bus/pci/devices/<BDF>/lab_gpu_isolation
+Date:		December 2026
+Contact:	PCI lab maintainers
+Description:
+		Available on one eligible downstream bridge explicitly
+		selected for isolation and reversible maintenance. Reads
+		report the software gate, either "isolated" or "released".
+		Check the hardware link state separately after errors.
+
+		Writing "release" as CAP_SYS_ADMIN requires an empty,
+		isolated bus with verified reserved windows. The kernel
+		enables the link and stages the expected GPU and audio
+		functions with driver_override set to "lab-gpu-staged".
+		Writing "isolate" requires an empty child bus. It asserts
+		Link Disable and restores the software scan guard.
+		Concurrent rescan or removal may return EBUSY. There is
+		no implicit driver detach, switch reset or power cycle.
+
+		Removing the bridge removes the control. A replacement
+		on the pinned boot path gets a fresh control in isolated
+		state. Reopen it only after checking DPC, the new windows
+		and the authorized GPU enrollment. An old open descriptor
+		cannot release a replacement device.

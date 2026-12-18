@@ -32,6 +32,7 @@
 #include <linux/aperture.h>
 #include <linux/unaligned.h>
 #include "pci.h"
+#include "lab-gpu-reversible.h"
 
 #ifndef ARCH_PCI_DEV_GROUPS
 #define ARCH_PCI_DEV_GROUPS
@@ -1692,6 +1693,7 @@ int __must_check pci_create_sysfs_dev_files(struct pci_dev *pdev)
 	if (!sysfs_initialized)
 		return -EACCES;
 
+	pci_lab_gpu_add_files(pdev);
 	return pci_create_resource_files(pdev);
 }
 
@@ -1706,6 +1708,7 @@ void pci_remove_sysfs_dev_files(struct pci_dev *pdev)
 	if (!sysfs_initialized)
 		return;
 
+	pci_lab_gpu_del_files(pdev);
 	pci_remove_resource_files(pdev);
 }
 

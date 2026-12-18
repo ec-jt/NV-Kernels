@@ -37,6 +37,9 @@
 #include <linux/suspend.h>
 #include <linux/switchtec.h>
 #include "pci.h"
+#include "lab-gpu-reversible.h"
+
+DECLARE_PCI_FIXUP_HEADER(0x11f8, 0x4052, pci_lab_gpu_reprobe);
 
 /*
  * Experimental software hotplug on explicitly selected G292-Z20 GPU ports.

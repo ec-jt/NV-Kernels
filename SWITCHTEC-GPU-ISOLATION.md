@@ -98,3 +98,68 @@ is alongside it. The original build manifest and source patch remain in
 `work/gpu-isolate-20261130`. No firmware or fleetwide deployment occurred.
 The tests exercise controlled isolation and normal kernel reset/restore,
 not every possible physical fault or vendor reset path.
+
+## Reversible port isolation for maintenance
+
+The reversible option applies to a single previously verified G292-Z20
+PM40052 downstream port under an AMD root, with the GPU and audio pair
+`10de:2b85` and `10de:22e8`. It requires both boot flags. For example,
+on a host where the verified GPU port is `0000:c2:00.0`, use
+`lab_gpu_isolate=0000:c2:00.0 lab_gpu_reversible=0000:c2:00.0`.
+Do not include the port in the software hotplug list. Without the second
+flag the existing isolation policy is unchanged.
+
+The allocator requests 4 KiB I/O, 65 MiB non-prefetchable memory aligned
+to 64 MiB, and 33,089 MiB prefetchable memory aligned to 32 GiB. It
+preserves assigned windows and treats additional space as optional on the
+last retry. Insufficient resources keep the connection isolated. A release
+does not request allocation changes on any other branch.
+
+1. Use a one-time boot with a known isolated fallback. Verify the kernel
+   match and disable logs, `LAB|GPU-REV` readiness, empty child bus,
+   upstream forwarding, switch management and all survivor UUIDs.
+2. Hold the maintenance lock, pause conflicting recovery, drain users and
+   keep workload services held. Retain any independent storage holds.
+   Write `release` to the selected bridge's `lab_gpu_isolation` file.
+   The kernel waits for an active ×16 link, checks both IDs, scans only
+   slot zero, assigns endpoint resources and checks the BARs. A failure
+   rolls back before driver binding. Verify hardware readback after errors.
+3. Both functions start with driver override `lab-gpu-staged`. Verify
+   identities, assignments, unchanged peers and error logs. Explicitly
+   release the GPU override and bind the driver only for a controlled
+   diagnostic. Verify the expected UUID, CUDA results and health. If the
+   GPU is retained, revalidate the expanded enrollment before resuming
+   automatic recovery. A newly detected GPU cannot enroll itself.
+4. To close the port, drain all users of the returning card, prevent
+   rebinding, unbind only its drivers and remove both unbound functions
+   through normal PCI removal. Write `isolate` to the bridge control.
+   The kernel refuses to close a populated bus. Verify Link Disable,
+   zero children, unchanged sibling allocations and the original survivor
+   set before restoring the previous recovery policy.
+
+The release is local to the running port instance. Early isolation applies
+again on the next boot or rediscovery of the bridge. This facility cannot
+supply slot power or guarantee containment of a new electrical fault.
+
+## Recovery after a downstream fault
+
+Use the same canonical port for all three selectors. The third selector
+is `lab_switchtec_dpc=0000:c2:00.0` on the example topology. Linux binds
+the native DPC service at the selected downstream port and retains root
+containment. Verify the IRQ, driver, fatal enable, interrupt enable and
+clear trigger before release. Keep pciehp off that port.
+
+Bridge removal drops its sysfs file. A rescan on the pinned AMD root and
+Switchtec upstream recreates the file in isolated state. An HPC bit that
+reappears on this port after reset must not transfer ownership to pciehp.
+This exception requires a boot-verified reversible port without a slot
+power controller. The new bridge requests aligned windows through the PCI
+allocator. For a pair of these cards the optional upstream floor is
+193 MiB non-prefetchable and 98,625 MiB prefetchable. The live root and
+assigned peer windows are left alone. Any missing space keeps the gate
+closed. The controller verifies newly allocated addresses and capacities.
+
+See `tools/gpu-auto-recovery/README.md` for the extra opt-in needed to
+retry a previously admitted GPU. A DPC software trigger exercises the
+containment path. Confirm a physical Surprise Down separately with the
+switch counter and event timeline.

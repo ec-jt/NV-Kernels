@@ -20,6 +20,7 @@
 #include <linux/aer.h>
 
 #include "../pci.h"
+#include "../lab-gpu-reversible.h"
 #include "portdrv.h"
 
 /*
@@ -205,6 +206,69 @@ intx_irq:
 	return 0;
 }
 
+/*
+ * Opt in one GPU-facing PM40052 port to the normal Linux DPC driver.
+ * The AER service only binds to roots/RCECs.  A switch port can have
+ * native AER reporting and a DPC interrupt without that service.
+ */
+static char lab_switchtec_dpc_bdf[sizeof("0000:00:00.0")] __ro_after_init;
+static bool lab_switchtec_dpc_invalid __ro_after_init;
+
+static int __init lab_switchtec_dpc_setup(char *str)
+{
+	/* Compare against the complete canonical PCI name at probe time. */
+	if (!str || strlen(str) != sizeof(lab_switchtec_dpc_bdf) - 1 ||
+	    lab_switchtec_dpc_bdf[0] || lab_switchtec_dpc_invalid) {
+		lab_switchtec_dpc_invalid = true;
+		lab_switchtec_dpc_bdf[0] = '\0';
+		pr_warn("LAB|DPC invalid or repeated selector, opt-in disabled\n");
+		return 1;
+	}
+
+	strscpy(lab_switchtec_dpc_bdf, str, sizeof(lab_switchtec_dpc_bdf));
+	return 1;
+}
+__setup("lab_switchtec_dpc=", lab_switchtec_dpc_setup);
+
+static bool lab_switchtec_dpc_port(struct pci_dev *dev)
+{
+	struct pci_dev *usp, *root;
+	u32 link;
+
+	if (!IS_ENABLED(CONFIG_PCIE_DPC) || !lab_switchtec_dpc_bdf[0] ||
+	    strcasecmp(pci_name(dev), lab_switchtec_dpc_bdf))
+		return false;
+
+	if (!dmi_match(DMI_SYS_VENDOR, "GIGABYTE") ||
+	    !dmi_match(DMI_PRODUCT_NAME, "G292-Z20-00") ||
+	    !dmi_match(DMI_BOARD_NAME, "MZ22-G20-00") ||
+	    dev->vendor != 0x11f8 || dev->device != 0x4052 ||
+	    pci_pcie_type(dev) != PCI_EXP_TYPE_DOWNSTREAM ||
+	    (dev->lab_gpu_isolate && !pci_lab_gpu_reversible(dev)) ||
+	    !pcie_aer_is_native(dev))
+		return false;
+
+	usp = pci_upstream_bridge(dev);
+	if (!usp || usp->vendor != dev->vendor || usp->device != dev->device ||
+	    pci_pcie_type(usp) != PCI_EXP_TYPE_UPSTREAM)
+		return false;
+
+	root = pci_upstream_bridge(usp);
+	if (!root || root->vendor != PCI_VENDOR_ID_AMD ||
+	    pci_pcie_type(root) != PCI_EXP_TYPE_ROOT_PORT ||
+	    !pcie_aer_is_native(root))
+		return false;
+
+	if (pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &link) ||
+	    !(link & PCI_EXP_LNKCAP_DLLLARC) ||
+	    FIELD_GET(PCI_EXP_LNKCAP_MLW, link) != 16)
+		return false;
+
+	pci_info(dev, "LAB|DPC selected for native service under %s\n",
+		 pci_name(root));
+	return true;
+}
+
 /**
  * get_port_device_capability - discover capabilities of a PCI Express port
  * @dev: PCI Express port to examine
@@ -264,7 +328,8 @@ static int get_port_device_capability(struct pci_dev *dev)
 	 */
 	if (pci_find_ext_capability(dev, PCI_EXT_CAP_ID_DPC) &&
 	    pci_aer_available() &&
-	    (pcie_ports_dpc_native || (services & PCIE_PORT_SERVICE_AER)))
+	    (pcie_ports_dpc_native || (services & PCIE_PORT_SERVICE_AER) ||
+	     lab_switchtec_dpc_port(dev)))
 		services |= PCIE_PORT_SERVICE_DPC;
 
 	/* Enable bandwidth control if more than one speed is supported. */

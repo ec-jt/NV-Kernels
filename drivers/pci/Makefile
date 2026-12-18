@@ -19,7 +19,7 @@ obj-$(CONFIG_GENERIC_PCI_IOMAP) += iomap.o
 endif
 
 obj-$(CONFIG_OF)		+= of.o
-obj-$(CONFIG_PCI_QUIRKS)	+= quirks.o lab-nvme-gen3.o
+obj-$(CONFIG_PCI_QUIRKS)	+= quirks.o lab-nvme-gen3.o lab-gpu-reversible.o
 obj-$(CONFIG_HOTPLUG_PCI)	+= hotplug/
 obj-$(CONFIG_PCI_ATS)		+= ats.o
 obj-$(CONFIG_PCI_IOV)		+= iov.o

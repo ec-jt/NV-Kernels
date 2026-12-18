@@ -3472,6 +3472,26 @@ Kernel parameters
 			Malformed, duplicate or repeated lists disable this option.
 			See SWITCHTEC-UPLINK-GEN3.md for scope and validation.
 
+	lab_switchtec_dpc= [PCI] Experimental native fatal containment.
+			Format: dddd:bb:ss.f (one downstream bridge PCI address).
+			Select one x16 PM40052 downstream port on a GIGABYTE
+			G292-Z20-00 with an AMD root and native AER. This adds
+			the standard Linux DPC service to the selected port.
+			An isolated target also requires lab_gpu_reversible.
+			Existing root policy, error masks and hotplug policy are
+			unchanged. Repeated selectors disable this opt-in.
+			Check the dpc driver, IRQ and control register before use.
+			Do not combine with the global pcie_ports=dpc-native.
+
+	lab_gpu_reversible= [PCI,X86-64] Experimental GPU isolation release.
+			Format: one dddd:bb:ss.f also in lab_gpu_isolate.
+			Request space for one 10de:2b85 GPU and 10de:22e8
+			audio function at boot and rescan. Keep isolation in effect
+			until a privileged lab_gpu_isolation sysfs request.
+			Only for an isolated G292-Z20 Switchtec downstream port
+			without pciehp. Malformed or repeated selectors disable
+			this override. See SWITCHTEC-GPU-ISOLATION.md.
+
 	lab_gpu_isolate= [PCI] Experimental GPU-facing Switchtec quarantine.
 			Format: dddd:bb:ss.f[,dddd:bb:ss.f...], up to 16 ports.
 			Select verified GPU-facing downstream ports on GIGABYTE

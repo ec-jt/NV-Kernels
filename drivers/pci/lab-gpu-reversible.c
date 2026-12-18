@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Guarded release of one isolated port at boot or after rediscovery. No autonomous
+ * link retries, bridge resizing, slot power operations or driver unbinds.
+ */
+#include <linux/capability.h>
+#include <linux/device/driver.h>
+#include <linux/hex.h>
+#include <linux/init.h>
+#include <linux/pci.h>
+#include <linux/pm_runtime.h>
+#include "pci.h"
+#include "lab-gpu-reversible.h"
+
+#if defined(CONFIG_X86_64) && defined(CONFIG_SYSFS)
+
+static char lab_port[13] __ro_after_init;
+static bool lab_seen __initdata;
+
+/* Pin the boot topology. Never retain a pointer to a removed bridge. */
+static char lab_up[13] __ro_after_init;
+static char lab_root[13] __ro_after_init;
+
+static bool lab_valid_bdf(const char *s)
+{
+	int i;
+
+	if (!s || strlen(s) != 12 || s[4] != ':' || s[7] != ':' ||
+	    s[10] != '.' || s[8] > '1' || s[11] > '7')
+		return false;
+	for (i = 0; i < 12; i++)
+		if (i != 4 && i != 7 && i != 10 && hex_to_bin(s[i]) < 0)
+			return false;
+	return true;
+}
+
+static int __init lab_gpu_reversible_setup(char *str)
+{
+	if (!lab_seen && lab_valid_bdf(str)) {
+		strscpy(lab_port, str, sizeof(lab_port));
+	} else {
+		lab_port[0] = '\0';
+		pr_warn("LAB|GPU-REV invalid or repeated selector, override off\n");
+	}
+	lab_seen = true;
+	return 1;
+}
+__setup("lab_gpu_reversible=", lab_gpu_reversible_setup);
+
+/* The existing early isolation quirk enforces the platform and slot gates. */
+static bool lab_path(struct pci_dev *port)
+{
+	struct pci_dev *up, *root;
+
+	if (!lab_port[0] || !port || strcasecmp(pci_name(port), lab_port) ||
+	    port->vendor != 0x11f8 || port->device != 0x4052 ||
+	    pci_pcie_type(port) != PCI_EXP_TYPE_DOWNSTREAM)
+		return false;
+	up = pci_upstream_bridge(port);
+	if (!up || up->vendor != 0x11f8 || up->device != 0x4052 ||
+	    pci_pcie_type(up) != PCI_EXP_TYPE_UPSTREAM)
+		return false;
+	root = pci_upstream_bridge(up);
+	if (system_state >= SYSTEM_RUNNING &&
+	    (!root || !lab_root[0] || strcmp(lab_up, pci_name(up)) ||
+	     strcmp(lab_root, pci_name(root))))
+		return false;
+	return root && root->vendor == PCI_VENDOR_ID_AMD &&
+	       pci_pcie_type(root) == PCI_EXP_TYPE_ROOT_PORT &&
+	       pci_is_root_bus(root->bus) &&
+	       !pci_find_host_bridge(port->bus)->preserve_config;
+}
+
+static bool lab_target(struct pci_dev *port)
+{
+	return lab_path(port) && !port->is_hotplug_bridge && !port->is_pciehp;
+}
+
+bool pci_lab_gpu_reversible(struct pci_dev *port)
+{
+	return port && port->lab_gpu_isolate && lab_target(port);
+}
+
+/*
+ * The switch may re-advertise HPC after a reset. Keep software ownership
+ * only on the original isolated slot, without slot power control. Run
+ * before the separate explicit hotplug allowlist, which takes precedence.
+ */
+void pci_lab_gpu_reprobe(struct pci_dev *port)
+{
+	u32 slot;
+
+	if (system_state < SYSTEM_RUNNING || !port->lab_gpu_isolate ||
+	    !lab_path(port) || !port->is_hotplug_bridge ||
+	    pcie_capability_read_dword(port, PCI_EXP_SLTCAP, &slot) ||
+	    !(slot & PCI_EXP_SLTCAP_HPC) || (slot & PCI_EXP_SLTCAP_PCP))
+		return;
+	port->is_hotplug_bridge = 0;
+	port->is_pciehp = 0;
+	pci_info(port, "LAB|GPU-REV retained isolated slot ownership after reset\n");
+}
+
+bool pci_lab_gpu_reserve(struct pci_bus *bus)
+{
+	/* Use the same optional allocation request on a rebuilt branch. */
+	return lab_port[0] && pci_lab_gpu_reversible(bus->self) &&
+	       list_empty(&bus->devices);
+}
+
+/* Only the recreated switch upstream, never the live root window. */
+bool pci_lab_gpu_pair(struct pci_bus *bus)
+{
+	struct pci_dev *dev;
+
+	if (system_state < SYSTEM_RUNNING || !lab_up[0] || !bus->self ||
+	    strcmp(pci_name(bus->self), lab_up))
+		return false;
+	for_each_pci_bridge(dev, bus)
+		if (dev->subordinate && pci_lab_gpu_reserve(dev->subordinate))
+			return true;
+	return false;
+}
+
+static bool lab_range_ok(struct resource *r, unsigned long flags,
+			 resource_size_t size, resource_size_t align)
+{
+	return r->parent && !r->child && (r->flags & flags) == flags &&
+	       !(r->flags & (IORESOURCE_UNSET | IORESOURCE_DISABLED)) &&
+	       r->start && r->end >= r->start && resource_size(r) >= size &&
+	       IS_ALIGNED(r->start, align);
+}
+
+static bool lab_windows_ready(struct pci_dev *port)
+{
+	struct resource *io = &port->resource[PCI_BRIDGE_IO_WINDOW];
+	struct resource *np = &port->resource[PCI_BRIDGE_MEM_WINDOW];
+	struct resource *pref = &port->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+	unsigned long flags = IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_MEM_64;
+	struct pci_dev *bridge;
+	u16 cmd;
+
+	if (!lab_range_ok(io, IORESOURCE_IO, SZ_4K, SZ_4K) ||
+	    !lab_range_ok(np, IORESOURCE_MEM, LAB_GPU_NP_SIZE, SZ_64M) ||
+	    (np->flags & IORESOURCE_PREFETCH) ||
+	    !lab_range_ok(pref, flags, LAB_GPU_PREF_SIZE, SZ_32G))
+		return false;
+
+	/* All ancestors must forward the existing ranges before link enable. */
+	for (bridge = port; bridge; bridge = pci_upstream_bridge(bridge)) {
+		if (pci_read_config_word(bridge, PCI_COMMAND, &cmd) ||
+		    cmd == 0xffff || !(cmd & PCI_COMMAND_MEMORY) ||
+		    !(cmd & PCI_COMMAND_IO) ||
+		    !resource_contains(&bridge->resource[PCI_BRIDGE_IO_WINDOW], io) ||
+		    !resource_contains(&bridge->resource[PCI_BRIDGE_MEM_WINDOW], np) ||
+		    !resource_contains(&bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW], pref))
+			return false;
+	}
+	return true;
+}
+
+static bool lab_link(struct pci_dev *port, bool enabled)
+{
+	u16 ctl, sta;
+
+	if (pcie_capability_read_word(port, PCI_EXP_LNKCTL, &ctl) ||
+	    pcie_capability_read_word(port, PCI_EXP_LNKSTA, &sta) ||
+	    ctl == 0xffff || sta == 0xffff || (sta & PCI_EXP_LNKSTA_LT))
+		return false;
+	if (!enabled)
+		return (ctl & PCI_EXP_LNKCTL_LD) && !(sta & PCI_EXP_LNKSTA_DLLLA);
+	return !(ctl & PCI_EXP_LNKCTL_LD) && (sta & PCI_EXP_LNKSTA_DLLLA) &&
+	       FIELD_GET(PCI_EXP_LNKSTA_NLW, sta) == 16;
+}
+
+static int lab_isolate(struct pci_dev *port)
+{
+	if (!list_empty(&port->subordinate->devices))
+		return -EBUSY;
+	port->lab_gpu_isolate = 1;
+	if (pci_lab_gpu_isolate(port) || !pcie_wait_for_link(port, false) ||
+	    !lab_link(port, false))
+		return -EIO;
+	return pci_save_state(port);
+}
+
+static bool lab_bar(struct pci_dev *dev, int bar, int window, resource_size_t size)
+{
+	struct resource *r = &dev->resource[bar];
+	struct pci_dev *port = dev->bus->self;
+
+	return r->parent == &port->resource[window] &&
+	       resource_size(r) == size && IS_ALIGNED(r->start, size) &&
+	       !(r->flags & (IORESOURCE_UNSET | IORESOURCE_DISABLED));
+}
+
+/* Probe only slot zero. Keep both functions unbound for operator validation. */
+static int lab_stage(struct pci_dev *port)
+{
+	struct pci_bus *bus = port->subordinate;
+	struct pci_dev *dev, *gpu = NULL, *audio = NULL;
+	const char *hold = "lab-gpu-staged";
+	int ret;
+
+	if (pci_scan_slot(bus, 0) != 2)
+		return -ENODEV;
+	list_for_each_entry(dev, &bus->devices, bus_list) {
+		if (dev->vendor != PCI_VENDOR_ID_NVIDIA || pci_is_bridge(dev) ||
+		    pci_dev_is_added(dev) || dev->dev.driver || dev->driver_override)
+			return -EBUSY;
+		if (!dev->devfn && dev->device == 0x2b85 && dev->class >> 16 == 0x03)
+			gpu = dev;
+		else if (dev->devfn == 1 && dev->device == 0x22e8 &&
+			 dev->class >> 8 == PCI_CLASS_MULTIMEDIA_HD_AUDIO)
+			audio = dev;
+		else
+			return -ENODEV;
+		ret = driver_set_override(&dev->dev, &dev->driver_override, hold,
+					  strlen(hold));
+		if (ret)
+			return ret;
+	}
+	if (!gpu || !audio)
+		return -ENODEV;
+
+	/* Assign only the new endpoints. Never resize the parent hierarchy. */
+	pci_assign_unassigned_bus_resources(bus);
+	if (!lab_bar(gpu, 0, PCI_BRIDGE_MEM_WINDOW, SZ_64M) ||
+	    !lab_bar(gpu, 1, PCI_BRIDGE_PREF_MEM_WINDOW, SZ_32G) ||
+	    !lab_bar(gpu, 3, PCI_BRIDGE_PREF_MEM_WINDOW, SZ_32M) ||
+	    !lab_bar(gpu, 5, PCI_BRIDGE_IO_WINDOW, 128) ||
+	    !lab_bar(audio, 0, PCI_BRIDGE_MEM_WINDOW, SZ_16K))
+		return -ENOSPC;
+	if (!lab_link(port, true) || !pci_device_is_present(gpu) ||
+	    !pci_device_is_present(audio) || pci_save_state(port))
+		return -EIO;
+	pci_bus_add_devices(bus);
+	return 0;
+}
+
+static int lab_release(struct pci_dev *port)
+{
+	struct pci_bus *bus = port->subordinate;
+	struct pci_dev *dev, *tmp;
+	u32 id, buses;
+	int ret;
+
+	if (!port->lab_gpu_isolate || !list_empty(&bus->devices))
+		return -EBUSY;
+	if (!lab_link(port, false) || !lab_windows_ready(port))
+		return -ENOSPC;
+	if (pci_read_config_dword(port, PCI_PRIMARY_BUS, &buses) ||
+	    (u8)buses != port->bus->number || (u8)(buses >> 8) != bus->number ||
+	    (u8)(buses >> 16) != bus->number)
+		return -EINVAL;
+
+	/* Keep the software gate closed through link training and ID checks. */
+	ret = -EIO;
+	if (pcie_capability_clear_word(port, PCI_EXP_LNKCTL,
+				       PCI_EXP_LNKCTL_LD | PCI_EXP_LNKCTL_RL) ||
+	    !pcie_wait_for_link(port, true) || !lab_link(port, true))
+		goto rollback;
+	ret = -ENODEV;
+	if (!pci_bus_read_dev_vendor_id(bus, 0, &id, 1000) || id != 0x2b8510de ||
+	    !pci_bus_read_dev_vendor_id(bus, 1, &id, 1000) || id != 0x22e810de)
+		goto rollback;
+
+	port->lab_gpu_isolate = 0;
+	ret = lab_stage(port);
+	if (!ret)
+		return 0;
+
+	/* Only our newly scanned, unpublished devices can be on this bus. */
+	list_for_each_entry_safe_reverse(dev, tmp, &bus->devices, bus_list) {
+		if (WARN_ON_ONCE(pci_dev_is_added(dev) || dev->dev.driver))
+			return -EBUSY;
+		pci_stop_and_remove_bus_device(dev);
+	}
+rollback:
+	if (lab_isolate(port)) {
+		pci_err(port, "LAB|GPU-REV isolation readback failed after error %d\n", ret);
+		return -EIO;
+	}
+	return ret;
+}
+
+static ssize_t lab_gpu_isolation_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct pci_dev *port = to_pci_dev(dev);
+	ssize_t ret;
+
+	if (!mutex_trylock(&pci_rescan_remove_lock))
+		return -EBUSY;
+	ret = sysfs_emit(buf, "%s\n", port->lab_gpu_isolate ? "isolated" : "released");
+	pci_unlock_rescan_remove();
+	return ret;
+}
+
+static ssize_t lab_gpu_isolation_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct pci_dev *port = to_pci_dev(dev);
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!sysfs_streq(buf, "release") && !sysfs_streq(buf, "isolate"))
+		return -EINVAL;
+	if (!mutex_trylock(&pci_rescan_remove_lock))
+		return -EBUSY;
+	ret = -ENODEV;
+	if (!lab_target(port) || !port->subordinate ||
+	    pci_dev_is_disconnected(port))
+		goto out;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		goto out;
+	ret = sysfs_streq(buf, "release") ? lab_release(port) : lab_isolate(port);
+	pci_info(port, "LAB|GPU-REV %s rc=%d\n",
+		 sysfs_streq(buf, "release") ? "release" : "isolate", ret);
+	pm_runtime_put(dev);
+out:
+	pci_unlock_rescan_remove();
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(lab_gpu_isolation);
+
+/* PCI creates these files after allocating the branch, including rescans. */
+void pci_lab_gpu_add_files(struct pci_dev *port)
+{
+	struct pci_dev *up;
+	u32 cap;
+	int ret;
+
+	if (!pci_lab_gpu_reversible(port) || !port->subordinate ||
+	    !port->link_active_reporting ||
+	    pcie_capability_read_dword(port, PCI_EXP_LNKCAP, &cap) ||
+	    FIELD_GET(PCI_EXP_LNKCAP_MLW, cap) != 16 ||
+	    !lab_link(port, false))
+		return;
+	up = pci_upstream_bridge(port);
+	if (system_state < SYSTEM_RUNNING && !lab_root[0]) {
+		strscpy(lab_up, pci_name(up), sizeof(lab_up));
+		strscpy(lab_root, pci_name(pci_upstream_bridge(up)), sizeof(lab_root));
+	}
+	ret = device_create_file(&port->dev, &dev_attr_lab_gpu_isolation);
+	pci_info(port, "LAB|GPU-REV control rc=%d windows=%s\n", ret,
+		 lab_windows_ready(port) ? "ready" : "insufficient");
+}
+
+void pci_lab_gpu_del_files(struct pci_dev *port)
+{
+	if (lab_port[0] && !strcasecmp(pci_name(port), lab_port))
+		device_remove_file(&port->dev, &dev_attr_lab_gpu_isolation);
+}
+#endif

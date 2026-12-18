@@ -31,6 +31,7 @@
 #include <linux/acpi.h>
 #include <linux/dmi.h>
 #include "pci.h"
+#include "lab-gpu-reversible.h"
 
 #define PCI_RES_TYPE_MASK \
 	(IORESOURCE_IO | IORESOURCE_MEM | IORESOURCE_PREFETCH |\
@@ -1392,6 +1393,27 @@ static void lab_np_minimum(struct pci_bus *bus, bool optional_pass,
 	*optional = optional_pass ? max(*optional, floor) : 0;
 }
 
+/* Keep the existing retry policy: the last pass may drop this space. */
+static void lab_gpu_window(bool pref, bool pair, bool optional,
+			   resource_size_t *size0,
+			   resource_size_t *size1, resource_size_t *min_align,
+			   resource_size_t *add_align)
+{
+	resource_size_t size = pref ? LAB_GPU_PREF_SIZE : LAB_GPU_NP_SIZE;
+	resource_size_t align = pref ? SZ_32G : SZ_64M;
+
+	/* Optional child sizes can lose their alignment in the parent sum. */
+	if (pair)
+		size += ALIGN(size, align);
+	if (optional) {
+		*size1 = max(*size1, size);
+		*add_align = max(*add_align, align);
+	} else {
+		*size0 = max(*size0, size);
+		*min_align = max(*min_align, align);
+	}
+}
+
 /**
  * pbus_size_mem() - Size the memory window of a given bus
  *
@@ -1530,6 +1552,13 @@ static void pbus_size_mem(struct pci_bus *bus, struct resource *b_res,
 			 (unsigned long long)(min_align >> 20));
 	}
 
+	if (pci_lab_gpu_reserve(bus))
+		lab_gpu_window(b_res->flags & IORESOURCE_PREFETCH, false,
+			       !!realloc_head, &size0, &size1, &min_align, &add_align);
+	else if (realloc_head && pci_lab_gpu_pair(bus))
+		lab_gpu_window(b_res->flags & IORESOURCE_PREFETCH, true, true,
+			       &size0, &size1, &min_align, &add_align);
+
 	if (size0) {
 		resource_set_range(b_res, min_align, size0);
 		b_res->flags &= ~IORESOURCE_DISABLED;
@@ -1608,6 +1637,8 @@ void __pci_bus_size_bridges(struct pci_bus *bus, struct list_head *realloc_head)
 		}
 		fallthrough;
 	default:
+		if (pci_lab_gpu_reserve(bus))
+			additional_io_size = max_t(resource_size_t, additional_io_size, SZ_4K);
 		pbus_size_io(bus, additional_io_size, realloc_head);
 
 		b_res = pbus_select_window_for_type(bus, IORESOURCE_MEM |
