@@ -163,3 +163,62 @@ See `tools/gpu-auto-recovery/README.md` for the extra opt-in needed to
 retry a previously admitted GPU. A DPC software trigger exercises the
 containment path. Confirm a physical Surprise Down separately with the
 switch counter and event timeline.
+
+## Independent training validation
+
+The rev2 kernel, [continuity controller](tools/gpu-auto-recovery/README.md#independent-cuda-continuity-trial)
+and [experimental NVIDIA/UVM pair](https://github.com/ec-jt/open-gpu-kernel-modules/tree/f843e18535ceed512faebfe987b1f6b4f714bffa/tests/lab)
+were tested together on one eight-GPU system. The PCI code and controller
+were checked against the tested source. The test retained a seven-GPU
+boot fallback and the existing storage holds. This is a lab result.
+There has been no fleet release of this combination.
+
+| Trial | Result | Limit |
+|---|---|---|
+| Earlier spontaneous loss | The switch's port 24 counter incremented, the adjacent link remained available and the target later stalled in receiver detection. | Earlier driver. The new recovery sequence was unavailable. |
+| Software DPC with an earlier DMA lifetime fix | Seven independent CUDA clients continued. The endpoint returned and all eight passed validation in 84.5 s. | Software containment with copy clients. |
+| Commanded physical link interruption during training | Xid 79 on the selected GPU. Its new PCI instance passed validation in 90.0 s while all seven other jobs continued. | No spontaneous counter increment or DPC containment message. The link could retrain. |
+
+The commanded test used eight independent, paced MNIST classifiers. The
+target link was inactive in 124 of 126 fast samples. Its sibling was
+active throughout. Eight corrected Advisory Non-Fatal AER events appeared.
+The masked Unsupported Request bit was already present before the command.
+The switch read 54.5°C just before the interruption. Neither this temperature
+nor the latched bit establishes the original fault's cause.
+
+The original target process failed with CUDA 719. After the automatic
+rebind a new process trained for 32 epochs and closed. Each of the seven
+survivors completed at least 1,132 additional epochs after validation with
+its original PID and CUDA context. The longest gap between survivor epoch
+completions was below 178 ms. All seven exited cleanly. Fresh CUDA checks
+and 64 MiB peer transfers in both directions on all four pairs passed
+after exit. There was no branch reset, shared module reload or reboot.
+
+Two references on the unregistered device remained after cleanup. The
+stall assertion flood stopped, but the driver counted 14,144,798 skipped
+polls and recorded two MMU unmap errors. The surviving applications were
+independent. Shared training collectives and peer DMA in flight at the
+moment of loss still need separate validation.
+
+During a separate passive run, the target trained for over 280 seconds
+at the faster pace and idled for 34, 31 and 75 seconds between training
+intervals. The link dropped to 2.5 GT/s and returned to 16 GT/s three times.
+Width stayed at ×16. The sibling continued training. No spontaneous event
+appeared through these transitions. This limited observation does not
+establish long-term stability or confirm recovery from the original fault.
+
+### What would confirm a spontaneous failure
+
+The [flight recorder](tools/testing/selftests/pci/switchtec-flight/README.md)
+is independent of the PCI journal collector. The commanded and passive
+training tests used PCI collector 1.1 with zero reported queue drops.
+Collector 1.2 and its bounded journal replay tests are included separately.
+Its presence in the repository does not change the service on a running host.
+
+Require a fresh, uncommanded Surprise Down counter increment on the
+affected port, valid switch reads bracketing it, and a matching same-boot
+link, AER, DPC or Xid timeline. Confirm that the sibling and the other six
+keep their original contexts, bindings and verified work through cleanup.
+Check fresh training on the returned endpoint and compare DMA owners at
+idle. Record a successful seven-GPU isolation separately if the endpoint
+never retrains. A missing management path leaves switch attribution open.
