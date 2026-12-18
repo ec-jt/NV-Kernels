@@ -1,0 +1,29 @@
+[Unit]
+Description=Switchtec flight recorder for temperatures, port counters, AER and link changes
+After=local-fs.target systemd-journald.service
+Before=sisc-gpu-fence.service
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/lab-switchtec-flight.py
+Restart=on-failure
+RestartSec=10
+StateDirectory=lab-switchtec-flight
+StateDirectoryMode=0700
+UMask=0077
+MemoryMax=128M
+CPUQuota=15%
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/sys/devices /sys/bus
+RestrictAddressFamilies=AF_UNIX
+TimeoutStopSec=8
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
