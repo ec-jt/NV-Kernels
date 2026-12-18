@@ -108,11 +108,17 @@ def verify_idle(w):
     e = w.e
     spec = e['switch_fence']
     guard = spec['idle_guard']
-    path, marker = guard['drop_in'], guard['marker']
-    pins = spec['pinned_files']
     require(sf.per_gpu(e) and not e.get('native_units') and not e.get('native_job_adapters')
             and not spec.get('cpu_scheduler') and not spec.get('managed_pairs'),
             'Idle profile has a workload manager')
+    if 'offline_mount' in guard:
+        from storage_guard import verify
+        verify(w)
+        require(not w.run(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader'], 30),
+                'Idle host has GPU work')
+        return
+    path, marker = guard['drop_in'], guard['marker']
+    pins = spec['pinned_files']
     require(path.startswith('/etc/systemd/system/docker.service.d/') and marker.startswith('/var/lib/')
             and all(sf.digest(f) == pins[f] for f in (path, marker))
             and read(path) == '[Unit]\nConditionPathExists=!' + marker, 'Changed Docker hold')

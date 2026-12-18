@@ -61,16 +61,33 @@ class Executor:
    with (ROOT/bdf/'config').open('rb') as f:c=f.read(64)
    return len(c)==64 and c[:2]!=b'\xff\xff' and (read(ROOT/bdf/'class')!='0x060400' or c[0x19]!=0)
   except OSError:return False
- def start_kernel_log_window(self):
+ def start_kernel_log_window(self,*,admission_nvme=None):
+  self.admission_nvme=admission_nvme
   log=self.run(['journalctl','-b','-n','1','--show-cursor','--no-pager'],30)
   cursors=re.findall(r'^-- cursor: (.+)$',log,re.M)
   assert len(cursors)==1,'Cannot delimit recovery kernel evidence'
   self.r['kernel_log_cursor']=cursors[0];self.save()
  def check_kernel_log_window(self):
-  log=self.run(['journalctl','-k','-b','--after-cursor='+self.r['kernel_log_cursor'],'--no-pager'],30,False)
+  log=self.run(['journalctl','-k','-b','--after-cursor='+self.r['kernel_log_cursor'],'--no-pager','-o','cat'],30,False)
   result=self.r['commands'][-1]
   assert result['rc']==0 or (result['rc']==1 and log=='-- No entries --' and not result['err'].strip()), 'Kernel journal query failed'
-  assert not re.search(r'NVRM: Xid|DPC: containment|Uncorrected|device recovery failed|I/O error|RmInitAdapter.*fail|BUG:|Oops:|UBSAN:|WARNING: CPU:',log,re.I),log
+  assert not re.search(r'NVRM: Xid|DPC: containment|Uncorrected|device recovery failed|RmInitAdapter.*fail|BUG:|Oops:|UBSAN:|WARNING: CPU:',log,re.I),log
+  errors=[line for line in log.splitlines() if re.search(r'I/O error',line,re.I)]
+  if errors:
+   # Managed workloads keep the original all-device I/O veto. GPU-only
+   # validation may account for an explicitly separate NVMe controller.
+   bdf=getattr(self,'admission_nvme',None)
+   if not bdf:
+    guard=getattr(self,'e',{}).get('switch_fence',{}).get('idle_guard',{})
+    if guard.get('offline_mount'):
+     from live_switch import verify_idle
+     verify_idle(self)
+     bdf=guard['nvme_bdf']
+   assert bdf,log
+   from storage_guard import attributable
+   assert all(attributable(line,self.e,bdf) for line in errors),log
+   self.r['separate_storage_errors']={'controller':bdf,'messages':errors}
+   self.save()
  def gpu(self):
   value=self.run(['nvidia-smi','--query-gpu=uuid,pci.bus_id,gpu_recovery_action,pcie.link.width.current','--format=csv,noheader,nounits'],30)
   g={}

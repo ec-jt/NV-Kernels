@@ -115,6 +115,9 @@ def enrollment(new_attempt=False,after_boot=False):
  assert probe.gpu()=={u:{'bdf':g['bdf'],'action':'None','width':g['width']} for u,g in gpus.items()}
  probe.resource_check(gpus)
  probe.check_kernel_log_window()
+ if 'offline_mount' in e.get('switch_fence',{}).get('idle_guard',{}):
+  from live_switch import verify_idle
+  verify_idle(probe)
  fresh=load(WATCH/'status.json')
  assert fresh['boot']==boot and 0<=time.time()-fresh['updated_at']<120 and fresh['journal_queue_drops']==heartbeat['journal_queue_drops'], 'Telemetry changed or lost events during validation'
  atomic(probe.w/'enrollment-telemetry.json',{'before':heartbeat,'after':fresh})
@@ -282,6 +285,10 @@ def main():
    assert not sf.MARKER.exists() and not (STATE/'pending-boot-isolation.json').exists()
    sf.check_registration(e,CONFIG)
    sf.check_retained(e['switch_fence'],e['gpus'],pci())
+   if 'offline_mount' in e['switch_fence'].get('idle_guard',{}):
+    from live_switch import verify_idle
+    from auto_rearm import HealthProbe
+    verify_idle(HealthProbe(e,command))
    assert time.time()-control['enrolled_at']<300, 'Prepare again with fresh enrollment'
    heartbeat=load(WATCH/'status.json')
    assert heartbeat['boot']==e['boot'] and 0<=time.time()-heartbeat['updated_at']<120

@@ -379,3 +379,64 @@ undergone a destructive fault-injection test.
 
 `canary` and `restore_canary.py` remain explicit idle-host maintenance tests.
 They are never called by the timer and do not automatically replenish a budget.
+
+## GPU validation with a held data volume
+
+The GPU boot gate can validate hardware independently of storage. In a
+GPU-only admission check, pass the reviewed data controller address to
+`worker.start_kernel_log_window(admission_nvme="0000:45:00.0")` before
+`worker.validate(...)`. This example address is specific to one host.
+Do not pass it when validating a managed workload. Keep the gate and
+executor digests in the host's boot configuration current.
+
+Install `storage_guard.py` with the controller. The checker resolves
+each reported NVMe namespace or partition through the kernel's block-device
+symlinks, so changes to device numbering do not move the exception to
+another disk. The enrolled PCI path must identify the selected NVMe
+controller outside every GPU root port. Only the recognized block, NVMe
+command and XFS log recovery I/O errors are recorded separately under
+`separate_storage_errors`. Unknown or mixed errors, ambiguous topology,
+Xids, DPC events, kernel faults and uncorrected errors still fail validation.
+Managed recovery retains its all-device I/O check.
+
+A separate, opt-in profile lets an idle machine revalidate and recover GPUs
+while SISC is installed and its data volume is explicitly held. A disk error
+alone never selects this profile. Preserve the managed configuration for
+later review. Enable `live_first`, `per_gpu`, `auto_rearm` and `enabled`
+in `switch_fence`. Set `revalidate_after_boot` at the top level. Keep the
+existing GPU identity, isolation, peer checker and recovery budget. Remove
+workload adapters and native units from the idle configuration. Do not use
+managed pairs, a CPU scheduler or native rearming in this profile.
+
+For the example volume, set the following value under `switch_fence`.
+
+```json
+"idle_guard": {"offline_mount": "/mnt/nvme0", "nvme_bdf": "0000:45:00.0"}
+```
+
+Provision the holds only on a verified idle host with the volume unmounted.
+The controller verifies them and never installs, removes or repairs them.
+
+- Permanently mask the corresponding mount unit and `docker.socket`
+  with links to `/dev/null` in `/etc/systemd/system`.
+- Create the root-owned marker `/var/lib/lab-gpu-recover/storage-offline`
+  containing the host UUID, mount path and controller address on one line,
+  separated by single spaces.
+- For each of `sisc-node.service`, `docker.service` and `containerd.service`,
+  install `99-lab-storage-offline.conf` in its system drop-in directory
+  under `/etc/systemd/system`. Use the two lines below and pin their files
+  and the marker by absolute path and SHA-256 in `switch_fence.pinned_files`.
+
+```ini
+[Unit]
+ConditionPathExists=!/var/lib/lab-gpu-recover/storage-offline
+```
+
+The controller requires the services and socket to stay inactive, no pending
+jobs, no GPU clients and the mount to stay absent. It rejects a changed
+role or guard before acting. The normal automatic rearm and boot budget
+rules apply. No boot, mount, workload restart or GPU reset is needed to
+validate an already healthy set. Restoring production requires separate
+storage recovery, removal of the reviewed holds and fresh validation of
+the managed workload profile. Never replay a saved budget over a later
+attempt or remove any GPU quarantine as part of a storage change.
