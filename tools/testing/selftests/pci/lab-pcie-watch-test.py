@@ -4,10 +4,46 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import Mock
+import queue
+import threading
 
 spec = importlib.util.spec_from_file_location("watch", Path(__file__).with_name("lab-pcie-watch.py"))
 w = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(w)
+
+
+class JournalTests(unittest.TestCase):
+    def test_replay_blocks_without_losing_or_reordering_entries(self):
+        journal = w.Journal.__new__(w.Journal)
+        journal.queue = queue.Queue(maxsize=2)
+        journal.dropped = 0
+        full = threading.Event()
+
+        def records():
+            yield '{"n": 1}'
+            yield '{"n": 2}'
+            full.set()
+            yield '{"n": 3}'
+            yield 'invalid'
+
+        journal.proc = Mock(stdout=records())
+        reader = threading.Thread(target=journal.consume, daemon=True)
+        reader.start()
+        self.assertTrue(full.wait(3))
+        self.assertTrue(reader.is_alive())
+        self.assertEqual(journal.drain(), [{"n": 1}, {"n": 2}])
+        reader.join(3)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(journal.drain(), [{"n": 3}])
+        self.assertEqual(journal.dropped, 1)  # Only the invalid record.
+
+    def test_batch_stays_bounded_during_continuous_refill(self):
+        journal = w.Journal.__new__(w.Journal)
+        journal.queue = Mock(maxsize=2)
+        journal.queue.get_nowait.side_effect = [1, 2, 3, queue.Empty]
+        self.assertEqual(journal.drain(), [1, 2])
+        self.assertEqual(journal.drain(), [3])
 
 
 class Attribution(unittest.TestCase):

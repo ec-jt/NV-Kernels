@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 
-VERSION = "1.1"
+VERSION = "1.2"
 BDF = re.compile(r"\b[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]\b")
 FAULT = re.compile(r"NVRM:.*(?:Xid|fallen|RmInitAdapter|GPU.*lost)|PCIe Bus Error|"
                    r"AER:.*(?:error|fail|received|recover)|DPC:.*(?:containment|fail)|"
@@ -259,21 +259,24 @@ class Journal:
                 try:
                     entry = json.loads(line)
                 except ValueError:
-                    continue
-                try:
-                    self.queue.put_nowait(entry)
-                except queue.Full:
                     self.dropped += 1
+                    continue
+                # A driver fault can produce tens of thousands of messages
+                # while sampling is paused. Backpressure journalctl instead
+                # of advancing the saved cursor across unprocessed records.
+                self.queue.put(entry)
         finally:
             self.dead = "Kernel journal reader exited"
 
     def drain(self):
         result = []
-        while True:
+        # Bound one pass even if the reader keeps refilling the FIFO.
+        while len(result) < self.queue.maxsize:
             try:
                 result.append(self.queue.get_nowait())
             except queue.Empty:
-                return result
+                break
+        return result
 
 
 class Recorder:
@@ -459,7 +462,8 @@ class Recorder:
                     self.capture(pending)
                     pending = []
             atomic(self.directory / "status.json", {"version": VERSION, "boot": self.boot,
-                   "updated_at": time.time(), "started_at": self.start, "state": "recording",
+                   "updated_at": time.time(), "started_at": self.start,
+                   "state": "recording" if journal.queue.empty() else "catching_up",
                    "journal_cursor": self.last_cursor, "journal_queue_drops": journal.dropped,
                    "last_sample_at": self.previous.get("time"), "last_gpu_query_rc": self.gpu.get("rc"),
                    "visible_gpus": len(self.gpu.get("gpus", {})), "remembered_gpus": len(self.inventory),

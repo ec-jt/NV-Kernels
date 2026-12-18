@@ -48,7 +48,11 @@ This recorder does not automatically cap links at Gen3 or recover devices.
 Full ordinary captures are limited to one per ten minutes, severe captures
 to one per minute and repeated identical trigger sets to one per ten minutes.
 All matching events continue into the bounded event log between captures.
-The journal queue is bounded; any queue loss is exposed in ``status.json``.
+A full 4096-entry queue pauses the journal reader until space is available.
+Each batch is bounded to keep sampling responsive during replay. While
+queued entries remain, ``status.json`` reports ``catching_up`` and automatic
+rearming waits for current telemetry. Invalid JSON increments ``journal_queue_drops``.
+Journal retention still limits how far the reader can resume after a pause.
 Collection can pause sampling while slower incident diagnostics run; existing
 independent fleet recorders provide additional timing evidence. NVML errors
 are reported as unknown inventory rather than healthy hardware. No recorded
