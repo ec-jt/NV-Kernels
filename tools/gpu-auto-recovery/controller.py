@@ -234,6 +234,10 @@ def tick():
  incident_path=Path(latest['path']).resolve()
  assert incident_path.parent==(WATCH/'incidents').resolve()
  incident=load(incident_path);heartbeat=load(WATCH/'status.json')
+ if 'LAB_GPU_CONTEXT_TRIAL' in os.environ:
+  from continuity import corroborate
+  incident=corroborate(incident,os.environ['LAB_GPU_CONTEXT_TRIAL'],command)
+  if incident is None:return
  # The executor acquires the maintenance lock before consuming its one attempt.
  plan=decide(e,incident,heartbeat,time.time())
  atomic(STATE/'latest-plan.json',plan)

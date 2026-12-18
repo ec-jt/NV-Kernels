@@ -370,18 +370,25 @@ class Executor:
    bypass=any(re.search(r'^\s*install\s+'+re.escape(m)+r'\s',Path(p).read_text(),re.M) for p in approved)
    self.run(['modprobe']+(['--ignore-install'] if bypass else [])+[m],90)
   self.run(['udevadm','settle','--timeout=30'],35)
- def validate(self,roundtrip,expected=None):
+ def validate(self,roundtrip,expected=None,*,independent=None):
+  if independent is not None:
+   assert self.r.get('trial_sha256') and self.r['drain_scope']==[independent] and self.plan['quarantine_gpu_uuids']==[independent]
+   self.r['isolated_cuda_probe']=independent
   self.phase('validating_survivors');g=self.gpu()
   assert set(g)==set(self.plan['expected_survivors'] if expected is None else expected) and all(x['action']=='None' for x in g.values()),g
   assert all(x['bdf']==self.e['gpus'][u]['bdf'] and x['width']>=self.e['gpus'][u]['width'] for u,x in g.items())
   self.resource_check(g);before=aer();self.r['validation_started']=time.time();self.r['cuda_tests']=[];self.save()
   for u,x in g.items():
-   result=json.loads(self.run(['python3','-c',roundtrip,x['bdf']],35))
+   result=json.loads(self.run(['python3','-c',roundtrip,x['bdf']]+([u] if independent else []),35))
    assert result['passed'] is True and result['bdf']==x['bdf']
    self.r['cuda_tests'].append(result)
   self.r['peer_tests']=[]
   byroot={}
-  for u,x in g.items():byroot.setdefault(self.e['gpus'][u]['root_port'],[]).append(x['bdf'])
+  for u,x in g.items():
+   byroot.setdefault(self.e['gpus'][u]['root_port'],[]).append(x['bdf'])
+  if independent in g:
+   # A returned diagnostic endpoint must complete both directions of its peer test.
+   assert len(byroot[self.e['gpus'][independent]['root_port']])==2,'Missing peer for returned GPU'
   for pair in byroot.values():
    if len(pair)==2:
     out=self.run([self.e['peer_check'],*pair],65);assert out.count('PASS 64MiB peer copy')==2;self.r['peer_tests'].append(pair)

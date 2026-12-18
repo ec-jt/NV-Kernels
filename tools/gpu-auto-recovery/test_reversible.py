@@ -1,0 +1,185 @@
+"""Exercise port ownership, local recovery, rebuild and negative paths."""
+import copy
+import unittest
+from unittest.mock import patch
+
+import executor
+import gpu_recovery as gpu
+import live_switch as live
+import reversible as rev
+import switch_fence as sf
+import test_gpu_recovery as fixtures
+
+
+class Reversible(unittest.TestCase):
+    device = fixtures.IndividualGPU.device
+    plan = fixtures.IndividualGPU.plan
+    write = fixtures.IndividualGPU.write
+    select = fixtures.IndividualGPU.select
+    run_command = fixtures.IndividualGPU.run_command
+
+    def setUp(self):
+        fixtures.IndividualGPU.setUp(self)
+        p = patch.object(rev, 'ROOT', self.root)
+        p.start()
+        self.addCleanup(p.stop)
+        self.port = self.e['gpus']['gpu0']['port']
+        self.e['switch_fence'].update(reversible_port=self.port, auto_rearm=True, idle_guard={})
+        self.w.r.update(drain_started=True)
+        self.select('gpu0')
+        self.ctl = self.root / self.port / 'lab_gpu_isolation'
+        self.ctl.write_text('isolated')
+        self.dpc = dict(boot='abcd', time=199, kind='kernel',
+                        message='pcieport ' + self.port + ': DPC: containment event, '
+                                'status:0x0009: unmasked uncorrectable error detected')
+
+    def test_no_release_replay_on_write_error(self):
+        from unittest.mock import Mock
+        w = Mock()
+        rev.write(w, self.ctl, 'release')
+        argv = w.run.call_args.args[0]
+        with patch('sys.argv', ['-c', *argv[-2:]]), patch('os.open', return_value=99), \
+                patch('os.close') as close, patch('os.write', side_effect=OSError(5, 'EIO')) as write:
+            with self.assertRaises(OSError):
+                exec(argv[3], {})
+            write.assert_called_once_with(99, b'release\n')
+            close.assert_called_once_with(99)
+
+    def test_downstream_dpc_with_corroboration(self):
+        self.i['trigger'].append(self.dpc)
+        self.assertEqual(self.plan(), self.p)
+        self.i['trigger'][1]['message'] = self.dpc['message'].replace(
+            '0x0009: unmasked uncorrectable error', '0x0027: software trigger')
+        self.assertEqual(self.plan(), self.p)
+        self.i['trigger'] = [self.dpc]
+        self.assertEqual(self.plan()['action'], 'ignore')
+
+    def test_wrong_or_unconfigured_port(self):
+        self.i['trigger'].append(self.dpc)
+        self.e['switch_fence']['reversible_port'] = self.e['gpus']['gpu1']['port']
+        self.assertEqual(self.plan()['action'], 'ignore')
+        self.assertIsNone(rev.selected(self.w))
+        del self.e['switch_fence']['reversible_port']
+        self.assertEqual(self.plan()['action'], 'ignore')
+
+    def test_expanded_fault(self):
+        self.i['trigger'].append(self.dpc)
+        self.i['trigger'].append(dict(self.dpc, message='pcieport 0000:00:03.1: '
+                                      'DPC: containment event, ERR_FATAL received from ' + self.port))
+        self.assertEqual(self.plan()['action'], 'ignore')
+
+    def test_reject_old_fence(self):
+        self.e['offline'] = {'gpu0': {}}
+        with self.assertRaises(ValueError):
+            rev.selected(self.w)
+
+    def test_preserve_driver_only_with_healthy_peers(self):
+        visible = copy.deepcopy(self.full)
+        del visible['gpu0']
+        with patch.object(sf, 'confirm', return_value=visible):
+            self.assertTrue(rev.keep_driver(self.w))
+            visible['gpu1']['action'] = 'Reboot'
+            self.assertFalse(rev.keep_driver(self.w))
+
+    def test_single_path_does_not_unload(self):
+        with patch.object(live, 'checked_tree'), patch.object(rev, 'keep_driver', return_value=True), \
+                patch.object(rev, 'recover_local') as local:
+            live.recover_hardware(self.w, self.file)
+            local.assert_called_once_with(self.w, self.file)
+            self.w.unload_driver.assert_not_called()
+            self.w.write.assert_not_called()
+
+    def test_rollback_verified_before_fencing(self):
+        def fail(*args):
+            self.w.r['commands'].append(dict(rc=1, err='[Errno 5] Input/output error'))
+            raise RuntimeError('link')
+        with patch.object(rev, 'control', return_value=self.ctl), \
+                patch.object(rev, 'empty', return_value=True), patch.object(rev, 'write', side_effect=fail):
+            self.assertFalse(rev.release_once(self.w, 'gpu0', True))
+            with self.assertRaises(ValueError):
+                rev.release_once(self.w, 'gpu0', True)
+            self.assertEqual(len(self.w.r['commands']), 1)
+
+    def test_no_blind_retry_on_timeout(self):
+        self.w.r['commands'] = [dict(rc=124)]
+        with patch.object(rev, 'control', return_value=self.ctl), \
+                patch.object(rev, 'empty', return_value=True), patch.object(rev, 'write', side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                rev.release_once(self.w, 'gpu0', True)
+
+    def test_rebuilt_port_retried_only_if_empty_and_closed(self):
+        self.w.plan = sf.branch(self.e, self.e['gpus']['gpu0']['root_port'])
+        self.w.r['branch_reset_count'] = 1
+        present = set(self.e['pci']) - {self.e['gpus']['gpu0']['bdf']}
+        with patch.object(live, 'checked_tree', return_value=present), \
+                patch.object(rev, 'empty', return_value=True), patch.object(rev, 'release_once') as retry:
+            rev.retry_rebuilt(self.w)
+            retry.assert_called_once_with(self.w, 'gpu0', loaded=False)
+            retry.reset_mock()
+            self.ctl.write_text('released')
+            rev.retry_rebuilt(self.w)
+            self.ctl.write_text('isolated')
+            present.remove(self.w.plan['management'])
+            rev.retry_rebuilt(self.w)
+            retry.assert_not_called()
+
+    def test_closed_failure_saves_only_target(self):
+        self.w.gpu.return_value = {u: g for u, g in self.full.items() if u != 'gpu0'}
+        with patch.object(live, 'verify_idle'), patch.object(live, 'checked_tree'), \
+                patch.object(rev, 'recycle', return_value=False), patch.object(rev, 'empty', return_value=True), \
+                patch.object(sf, 'persist_pair') as fence:
+            rev.recover_local(self.w, self.file)
+            self.assertEqual(fence.call_args.kwargs['targets'], ['0000:03:00.0'])
+            self.assertEqual(len(self.w.r['expected_after_recovery']), 7)
+            self.w.unload_driver.assert_not_called()
+
+    def test_driver_kept_and_all_return(self):
+        self.w.gpu.return_value = self.full
+        with patch.object(live, 'verify_idle'), patch.object(live, 'checked_tree'), \
+                patch.object(rev, 'recycle', return_value=True), patch.object(sf, 'persist_pair') as fence:
+            rev.recover_local(self.w, self.file)
+            fence.assert_not_called()
+            self.assertEqual(len(self.w.r['expected_after_recovery']), 8)
+            self.assertTrue(self.w.r['live_recovered'])
+            self.w.unload_driver.assert_not_called()
+
+    def test_staged_release_verifies_both_functions_before_rebind(self):
+        bdf = self.e['gpus']['gpu0']['bdf']
+        audio = bdf[:-1] + '1'
+        self.device((self.root / self.port).resolve(), audio, '0x10de', '0x040300')
+        for name, ident in ((bdf, '0x2b85'), (audio, '0x22e8')):
+            (self.root / name / 'device').write_text(ident)
+            (self.root / name / 'driver_override').write_text(rev.STAGED)
+        self.e['pci'] = executor.pci()
+        (self.root / self.port / 'current_link_width').write_text('16')
+        operations = []
+
+        def write(w, path, value):
+            operations.append((path.name, value))
+            if value == 'release':
+                self.ctl.write_text('released')
+            elif path.name == 'bind':
+                w.resource_check.assert_called_once()
+            else:
+                path.write_text(value)
+
+        with patch.object(rev, 'control', return_value=self.ctl), \
+                patch.object(rev, 'empty', return_value=True), patch.object(rev, 'write', side_effect=write), \
+                patch.object(live, 'checked_tree'):
+            self.assertTrue(rev.release_once(self.w, 'gpu0', True))
+        self.assertEqual(operations, [('lab_gpu_isolation', 'release'),
+                                      ('driver_override', ''), ('bind', bdf)])
+        self.assertEqual(executor.read(self.root / audio / 'driver_override'), rev.STAGED)
+
+    def test_switch_recovery_attempt_precedes_losses_and_driver_load(self):
+        self.w.plan = sf.branch(self.e, self.e['gpus']['gpu0']['root_port'])
+        order = []
+        self.w.load_driver.side_effect = lambda block: order.append('load')
+        self.w.gpu.return_value = self.full
+        self.e['switch_fence']['auto_rearm'] = False
+        with patch.object(live, 'rebuild', side_effect=lambda w: order.append('rebuild')), \
+                patch.object(rev, 'retry_rebuilt', side_effect=lambda w: order.append('release')), \
+                patch.object(gpu, 'pci_losses', side_effect=lambda w: (order.append('losses') or set())), \
+                patch.object(live, 'checked_tree'):
+            gpu.recover_devices(self.w, self.file, None)
+        self.assertEqual(order, ['rebuild', 'release', 'losses', 'load'])

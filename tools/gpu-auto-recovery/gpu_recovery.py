@@ -155,11 +155,17 @@ def recover_devices(w, enrollment, block):
         u = p['quarantine_gpu_uuids'][0]
         # For an electrically present device, rebuilding the driver is the
         # first recovery attempt. An inaccessible endpoint needs a port reset.
-        if sf.unreachable(e['gpus'][u]['bdf']):
+        if e['switch_fence'].get('reversible_port') == e['gpus'][u]['port']:
+            from reversible import recycle
+            recycle(w, u, loaded=False)
+        elif sf.unreachable(e['gpus'][u]['bdf']):
             reset_endpoint(w, u)
     else:
         require(p['action'] == 'recover_switch', 'Unknown recovery action')
         live.rebuild(w)
+        if e['switch_fence'].get('reversible_port'):
+            from reversible import retry_rebuilt
+            retry_rebuilt(w)
     failed = pci_losses(w)
     if failed:
         fence(w, enrollment, failed)

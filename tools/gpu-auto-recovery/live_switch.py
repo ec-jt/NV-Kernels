@@ -306,6 +306,10 @@ def rebuild(w):
 def recover_hardware(w, enrollment):
     w.start_kernel_log_window()
     checked_tree(w)
+    if sf.per_gpu(w.e) and w.e['switch_fence'].get('reversible_port'):
+        from reversible import keep_driver, recover_local
+        if keep_driver(w):
+            return recover_local(w, enrollment)
     block = w.unload_driver()
     if sf.per_gpu(w.e):
         from gpu_recovery import recover_devices

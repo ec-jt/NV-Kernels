@@ -440,3 +440,71 @@ validate an already healthy set. Restoring production requires separate
 storage recovery, removal of the reviewed holds and fresh validation of
 the managed workload profile. Never replay a saved budget over a later
 attempt or remove any GPU quarantine as part of a storage change.
+
+## Reversible downstream recovery
+
+Use `switch_fence.reversible_port` only with a validated, active GPU on
+the same port as `lab_gpu_isolate`, `lab_gpu_reversible` and
+`lab_switchtec_dpc`. Set `live_first`, `per_gpu` and `auto_rearm` true.
+Verify the sysfs gate, matching boot selectors, DPC interrupt, complete
+GPU plus audio identity and resources before enrollment. Include
+`reversible.py` in the deployed controller. The port is never inferred
+from a fault message. The boot isolation still applies on a new boot.
+
+The controller accepts a local downstream DPC record only for this port,
+with independent inventory evidence. In the idle profile, if all peers
+remain healthy after draining, it detaches only the affected GPU, closes
+the empty port and requests one guarded release. The shared NVIDIA driver
+stays loaded. A driver-wide recovery action still requires the normal
+drain and driver reload. A confirmed switch loss retains the one existing
+branch reset. After rediscovery the same attempt can request one release
+of the isolated endpoint before deciding which GPUs to fence. Neither
+case can retry an earlier fence or authorize another reboot or reset.
+
+Check the attempt record for `driver_preserved`, `branch_reset_count`,
+`release_attempt`, `live_recovered` and `failed_uuids`. A synchronous
+training failure requires verified closed-state readback before the
+controller can fence just the failed GPU. Unknown hardware state, timeouts
+or unexpected devices require review. Existing survivor tests, observation
+period, rate limit and admission guards still apply. A healthy survivor
+set does not establish uninterrupted workload execution.
+
+## Independent CUDA continuity trial
+
+The boot-scoped diagnostic uses the
+[matched NVIDIA/UVM experiment](https://github.com/ec-jt/open-gpu-kernel-modules/tree/f843e18535ceed512faebfe987b1f6b4f714bffa/tests/lab)
+and the [Switchtec flight recorder](../testing/selftests/pci/switchtec-flight/README.md).
+Install `continuity.py` and `reversible.py` with the controller sources.
+Ordinary enrollment leaves `LAB_GPU_CONTEXT_TRIAL` unset. The lab path
+requires its value to match the SHA-256 of a root-owned, short-lived
+`/run/lab-gpu-context/active.json`. Keep trial files, workload logs and
+host identity outside source control. This mode requires a separate
+maintenance window with production workloads held.
+
+The manifest binds the host, boot, control budget, enrollment, process
+identities, context handles, module instances, PCI devices, target and
+client script. All eight jobs must be independent and confined to one GPU
+each. Check the target's passive BAR1 peers and bidirectional peer copies
+before the trial. An independently verified missing endpoint on the
+selected port is the only eligible action. A delayed Xid can corroborate
+one matching local DPC using real same-boot kernel messages in the
+bounded incident window. A DPC message alone is insufficient.
+
+1. Request that the target diagnostic release its context. Verify it has
+   exited and there are no unknown open handles. Reject a changed target,
+   stale manifest, unexpected owner, shared failure or unhealthy survivor.
+2. Recheck authorization and consume one attempt. Keep the shared driver
+   loaded and process only the selected endpoint. This trial has no
+   fallback to a branch reset, global workload drain or driver reload.
+3. Check survivor PIDs, process start times, CUDA contexts, device handles,
+   forward progress and uninterrupted PCI bindings at every checkpoint.
+   Validate fresh CUDA on a returning GPU and check all survivor devices
+   and peer pairs. The original failing job needs a new process or a
+   checkpoint restart even if the endpoint returns.
+4. Close clients cooperatively. Verify context destruction, unchanged boot
+   and module identities, fresh CUDA and peer transfers, and compare DMA
+   owners at the same idle state. Remove trial overrides, verify the
+   original service command and confirm actual controller state separately
+   from timer activity. Keep storage holds and existing fences in place.
+
+See [hardware validation and remaining gaps](../../SWITCHTEC-GPU-ISOLATION.md#independent-training-validation).

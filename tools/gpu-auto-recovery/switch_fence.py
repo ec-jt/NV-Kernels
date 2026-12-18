@@ -5,6 +5,7 @@ tree, never supply a PCI write address. Only live_first permits a managed drain.
 """
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -16,6 +17,9 @@ MARKER = STATE / 'switch-fence.json'
 FENCE = 'fenced-none'
 PCI_FIELDS = ('path', 'vendor', 'device', 'class')
 DPC = re.compile(r'pcieport (\S+): DPC: containment.*ERR_FATAL received from (\S+)')
+LOCAL_DPC = re.compile(
+    r'pcieport (\S+): DPC: containment event, status:0x[0-9a-fA-F]{4}: '
+    r'(?:unmasked uncorrectable error|software trigger) detected$')
 XID = re.compile(r'Xid \(PCI:([0-9a-fA-F:]+)\):\s*79\b')
 
 
@@ -211,6 +215,7 @@ def select(e, incident, now):
     lost_paths = set()
     vanished = set()
     sources = set()
+    contained = set()
     xids = set()
     reports = set()
     for v in incident.get('trigger', []) + incident.get('recent_events', []):
@@ -224,9 +229,14 @@ def select(e, incident, now):
             msg = v.get('message', '')
             if 'DPC: containment' in msg:
                 m = DPC.search(msg)
-                if not m or m[1].lower() != root:
+                local = LOCAL_DPC.fullmatch(msg)
+                selected = e['switch_fence'].get('reversible_port')
+                if local and local[1].lower() == selected and selected in plan['ports']:
+                    contained.add(selected)
+                elif m and m[1].lower() == root:
+                    sources.add(m[2].lower())
+                else:
                     return skip('Unrelated or ambiguous containment')
-                sources.add(m[2].lower())
             for b in XID.findall(msg):
                 xids.add(b.lower() + '.0')
         elif v.get('kind') in ('gpu_missing_from_nvml', 'gpu_recovery_requested'):
@@ -242,6 +252,10 @@ def select(e, incident, now):
         elif (v.get('kind') == 'bridge_bus_numbers_changed'
               and v.get('after') in ([0, 0, 0], [255, 255, 255])):
             lost_paths.add(v['bdf'])
+    # Local DPC is not proof of a lost GPU. Require a fresh, independent
+    # NVML, Xid or disappearance report, just as for other single faults.
+    if contained and single and sources:
+        return skip('Containment reached the root')
     topology_lost = (up in lost_paths and set(plan['ports']) <= lost_paths | vanished)
     disappeared = {up, mgmt} | targets | set(plan['ports'])
     if sources - ({up, mgmt, root} | set(plan['ports'])) or xids - targets:
@@ -454,6 +468,11 @@ def execute(worker, recheck, consume, enrollment):
     time.sleep(2)
     confirm(worker, plan)
     recheck()
+    # A continuity trial must never fall back to a switch or shared driver
+    # reset, even if the manifest is missing, expired or the fault spreads.
+    if 'LAB_GPU_CONTEXT_TRIAL' in os.environ:
+        from continuity import recover
+        return recover(worker, recheck, consume, enrollment, os.environ['LAB_GPU_CONTEXT_TRIAL'])
     if plan['action'] in ('recover_switch', 'recover_gpu'):
         from live_switch import recover
         return recover(worker, recheck, consume, enrollment)
