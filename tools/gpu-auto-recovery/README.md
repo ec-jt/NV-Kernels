@@ -6,6 +6,10 @@ one attempt. By default an operator must authorize the next one. SISC, verified 
 and registered native hosts can opt into health-based rearming below. The
 controller never reboots.
 
+See the [rev3 field results](../../SWITCHTEC-GPU-ISOLATION.md#rev3-field-results)
+for the tested kernel and NVIDIA revisions, seven-to-eight GPU checks,
+and limits of the evidence for automatic recovery after a hardware loss.
+
 A root-owned `/etc/lab-gpu-recover/host.json` records `version: 1`, `host_uuid`,
 `expected_gpu_uuids`, `allow_managed_gpu_pause: true`, and the absolute
 `peer_check` path and its `peer_sha256`. Enrollment verifies current host and

@@ -1,5 +1,9 @@
 # Boot-selected GPU connection isolation
 
+For the later reversible isolation experiment, see the
+[rev3 field results](#rev3-field-results) and the
+[recovery controller](tools/gpu-auto-recovery/README.md).
+
 Candidate release: `7.0.0-hotplug-gpu-isolate1`. Hardware validation passed
 on servers 143 and 139 on 2026-11-30; this is not a fleetwide release.
 The existing `7.0.0-hotplug-gpu` release does not implement this flag.
@@ -293,3 +297,66 @@ the admission and release decisions without hardware. A hardware pass
 requires an uncommanded loss, continuous unaffected clients, bounded
 local recovery and clean teardown. Allocator warnings now fail validation.
 A run with no loss establishes compatibility only.
+
+### Rev3 field results
+
+**19 December 2026, through 17:38 UTC.** Three servers kept eight GPUs
+visible on rev3. No spontaneous Surprise Down was observed on these boots.
+The cause of the earlier receiver error remains open. Neither the 250 ms
+guard nor the new lost-device cleanup has been proven during that failure.
+
+The trial used kernel and controller revision `e52b375c`, kernel
+`7.0.0-auto-recovery-rev3` and NVIDIA 615.78.08 recovery source
+`7a9f4539`. The kernel image SHA-256 was
+`ea2e6573f4e93ef8a499056a0edbaac137cb16004394b242bedbab1dfdbbfda7`.
+The earlier [rev2 failure](#uncommanded-surprise-down-on-rev2) motivated
+the change. No firmware write or forced fault was part of this trial.
+
+| Server | Selected downstream port | Target / sibling | Trial and operating limits |
+|---|---|---|---|
+| 124 | 24 at `c2:00.0` | `c3:00.0` / `c4:00.0` | GPU 6 returned from isolation with GPU 7 present. The seven-GPU default remains available. Recovery is armed for idle operation. An independent storage hold kept SISC off. |
+| 113 | 24 at `03:00.0` | `04:00.0` / `05:00.0` | SISC resumed and managed recovery was armed. The `c4:00.0` link was ×8. The GPUDirect module service still failed, so RDMA remains unverified. |
+| 134 | 32 at `42:01.0` | `44:00.0` / `43:00.0` | SISC resumed and managed recovery was armed. Links at `43:00.0` and `c4:00.0` were ×8 and ×4 respectively. Correctable NIC-path errors persisted. |
+| 148 | Staged only | Outside the rev3 trial | The earlier kernel stayed active with six GPUs and an existing operator fence. Its revalidation and rearm provide no rev3 evidence. |
+
+Addresses above use PCI domain `0000`. They describe these boots only.
+On each rev3 host, boot isolation allowed CUDA checks on seven GPUs and
+peer checks on three pairs. Live release preserved the seven bindings.
+All eight then passed CUDA checks and four pairs passed in both directions.
+The original boot fallbacks remained available. A controlled release from
+isolation starts with a reachable switch and cannot reproduce a dead link.
+
+On server 124, eight independent MNIST clients ran for 24 minutes
+32.5 seconds. Each epoch checked a changing 256 KiB round trip. GPU 6
+completed 6,597 epochs and GPU 7 completed 6,574. Links sampled at Gen4 ×16
+under load and Gen1 ×16 at idle. All clients closed, fresh CUDA and peer
+checks passed, and outstanding DMA references returned from 648 to the idle
+baseline of 328. There were no lost-device retirements. The selected switch
+measured 51.1–56.7 °C during training and its prior Surprise Down count
+stayed at one. Two fan alarms remained open. The following hour at idle
+also passed without loss.
+
+Between 11:32 and 17:38 UTC, repeated checks on the three rev3 hosts
+found no new Xid, DPC containment or uncorrected PCIe event, no change
+of boot or GPU binding, and no recovery start. SISC was active on 113 and
+134. The retained hour ending at 17:38 UTC contained 178–183 samples per
+rev3 host, with gaps of at most 28 seconds. All reported eight GPUs and
+zero sampled utilization. We excluded earlier utilization summaries because
+the local analysis read the serial column. Use the recorder's named `utilization_percent`
+field. Service uptime and reserved GPU memory cannot establish training
+activity between samples.
+
+The [managed SISC policy](tools/gpu-auto-recovery/README.md#whole-switch-recovery-for-sisc)
+can pause workloads and reload the shared driver. The idle-only trial on
+124 and the independent-client continuity test have different limits.
+[Health-based rearming](tools/gpu-auto-recovery/README.md#health-based-rearming)
+requires five continuous healthy minutes, repeat validation and the rolling
+attempt budget. No unplanned loss exercised rearming here.
+
+For the next natural event, retain the same-boot AER and DPC timeline,
+switch counters before and after, controller decision, driver messages
+and per-client progress through cleanup. Verify the seven original
+contexts, check a fresh context on any returned endpoint and compare idle
+DMA owners and allocator warnings after exit. Report a fenced target,
+shared restart or lost sibling separately. Neither a successful rebind
+nor eight visible devices proves uninterrupted work.
