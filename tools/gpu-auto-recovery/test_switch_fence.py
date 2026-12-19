@@ -77,6 +77,23 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(len(self.p['expected_survivors']), 6)
         self.assertFalse(self.p['allow_automatic_reboot'])
 
+    def test_local_surprise_down_then_root_completion_timeout(self):
+        # A second DPC at the root had no ERR_FATAL source. Both endpoints
+        # disappeared and management returned EIO. A local retry is unsafe.
+        self.e['switch_fence']['reversible_port'] = '0000:02:00.0'
+        local = self.i['trigger'][0]
+        local['message'] = ('pcieport 0000:02:00.0: DPC: containment event, '
+                            'status:0x0021: unmasked uncorrectable error detected')
+        root = dict(local, realtime_us='184779760',
+                    message=('pcieport 0000:00:03.1: DPC: containment event, '
+                             'status:0x1f01: unmasked uncorrectable error detected'))
+        self.i['trigger'].insert(1, root)
+        for event, timestamp in zip(self.i['trigger'][2:], ('184781267', '184791105')):
+            event['realtime_us'] = timestamp
+        result = sf.select(self.e, self.i, 205)
+        self.assertEqual(result, dict(action='ignore', reason='Unrelated or ambiguous containment'))
+        self.assertEqual(self.plan()['action'], 'ignore')
+
     def test_single_live_gpu_needs_an_isolated_empty_sibling(self):
         off = self.e['gpus'].pop('gpu6')
         self.e['ports'].pop(off['port'])

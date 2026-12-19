@@ -166,6 +166,9 @@ switch counter and event timeline.
 
 ## Independent training validation
 
+**Rev2 rollout is on hold.** A subsequent hardware Surprise Down took
+both endpoints offline. See [the failure timeline](#uncommanded-surprise-down-on-rev2).
+
 The rev2 kernel, [continuity controller](tools/gpu-auto-recovery/README.md#independent-cuda-continuity-trial)
 and [experimental NVIDIA/UVM pair](https://github.com/ec-jt/open-gpu-kernel-modules/tree/f843e18535ceed512faebfe987b1f6b4f714bffa/tests/lab)
 were tested together on one eight-GPU system. The PCI code and controller
@@ -178,6 +181,7 @@ There has been no fleet release of this combination.
 | Earlier spontaneous loss | The switch's port 24 counter incremented, the adjacent link remained available and the target later stalled in receiver detection. | Earlier driver. The new recovery sequence was unavailable. |
 | Software DPC with an earlier DMA lifetime fix | Seven independent CUDA clients continued. The endpoint returned and all eight passed validation in 84.5 s. | Software containment with copy clients. |
 | Commanded physical link interruption during training | Xid 79 on the selected GPU. Its new PCI instance passed validation in 90.0 s while all seven other jobs continued. | No spontaneous counter increment or DPC containment message. The link could retrain. |
+| Subsequent uncommanded loss on rev2 | Fatal downstream Surprise Down followed by a fatal root Completion Timeout. Both GPUs were lost. | No active training jobs. Switch management failed. |
 
 The commanded test used eight independent, paced MNIST classifiers. The
 target link was inactive in 124 of 126 fast samples. Its sibling was
@@ -190,9 +194,14 @@ The original target process failed with CUDA 719. After the automatic
 rebind a new process trained for 32 epochs and closed. Each of the seven
 survivors completed at least 1,132 additional epochs after validation with
 its original PID and CUDA context. The longest gap between survivor epoch
-completions was below 178 ms. All seven exited cleanly. Fresh CUDA checks
+completions was below 178 ms. All seven reported successful exit. Fresh CUDA checks
 and 64 MiB peer transfers in both directions on all four pairs passed
 after exit. There was no branch reset, shared module reload or reboot.
+
+Kernel teardown failed a separate check. In both the software DPC trial
+and the commanded link trial, the allocator reported one object still in
+`uvm_gpu_chunk_5` during `deinit_chunk_split_cache`. The diagnostic begins
+with `BUG ` followed by a cache name. A check for `BUG:` alone misses it.
 
 Two references on the unregistered device remained after cleanup. The
 stall assertion flood stopped, but the driver counted 14,144,798 skipped
@@ -207,7 +216,41 @@ Width stayed at ×16. The sibling continued training. No spontaneous event
 appeared through these transitions. This limited observation does not
 establish long-term stability or confirm recovery from the original fault.
 
-### What would confirm a spontaneous failure
+### Uncommanded Surprise Down on rev2
+
+The same boot and experimental module pair later lost the selected GPU
+and its sibling with no fault injection or active compute jobs. The last
+PCI sample, about seven seconds earlier, had both downstream links at
+Gen1 ×16. The last valid switch reading was 54.3 °C about 25 seconds
+earlier. Management then returned EIO. Switch counter changes and the
+instantaneous temperature are unknown.
+
+| Elapsed from first trace | Kernel AER event | Subsequent effect |
+|---|---|---|
+| 0 ms | Downstream corrected Receiver Error | The first physical-layer indication. |
+| 24.921 ms | Downstream fatal Surprise Down | Local DPC fired with status `0x0021`. |
+| 204.655 ms | Root fatal Completion Timeout | Root DPC fired with status `0x1f01` across the shared branch. |
+
+The sibling had no fatal Surprise Down count. Both GPUs reported Xid 79
+after root containment. Both PCI recovery walks reported missing error
+callbacks and ended in failure. Six devices remained visible. No driver
+request for a host reboot was recorded for this event.
+
+An NVIDIA device allocation request was outstanding across local DPC.
+The root did not supply a usable transaction header. Timing alone cannot
+identify the PCI transaction or explain the initial receiver fault.
+The masked Unsupported Request bit had also been seen before the incident.
+
+The trial authorization had ended. No automatic attempt ran. Replaying
+the captured incident through `switch_fence.select` with the trial
+inventory returned `ignore` with reason `Unrelated or ambiguous containment`.
+The downstream was selected, but the second DPC had no explicit
+`ERR_FATAL received from` source. The controller cannot safely treat
+this as a single-device retry. The synthetic two-DPC regression in
+`test_switch_fence.py` preserves that boundary. The root had already
+contained the branch before userspace captured the incident.
+
+### Evidence needed for a recovery claim
 
 The [flight recorder](tools/testing/selftests/pci/switchtec-flight/README.md)
 is independent of the PCI journal collector. The commanded and passive
@@ -215,9 +258,9 @@ training tests used PCI collector 1.1 with zero reported queue drops.
 Collector 1.2 and its bounded journal replay tests are included separately.
 Its presence in the repository does not change the service on a running host.
 
-Require a fresh, uncommanded Surprise Down counter increment on the
-affected port, valid switch reads bracketing it, and a matching same-boot
-link, AER, DPC or Xid timeline. Confirm that the sibling and the other six
+A same-boot fatal AER Surprise Down trace identifies the reporting port
+even if management fails. To independently verify switch counters, obtain
+successful reads bracketing a fresh increment. Confirm that the sibling and the other six
 keep their original contexts, bindings and verified work through cleanup.
 Check fresh training on the returned endpoint and compare DMA owners at
 idle. Record a successful seven-GPU isolation separately if the endpoint
