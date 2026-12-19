@@ -36,6 +36,7 @@
 #include <ras/ras_event.h>
 
 #include "../pci.h"
+#include "../lab-gpu-reversible.h"
 #include "portdrv.h"
 
 #define aer_printk(level, pdev, fmt, arg...) \
@@ -1357,8 +1358,13 @@ static inline void aer_process_err_devices(struct aer_err_info *e_info)
 
 	/* Report all before handling them, to not lose records by reset etc. */
 	for (i = 0; i < e_info->error_dev_num && e_info->dev[i]; i++) {
-		if (aer_get_device_error_info(e_info, i))
+		if (aer_get_device_error_info(e_info, i)) {
+			if (e_info->severity == AER_CORRECTABLE &&
+			    !PCI_POSSIBLE_ERROR(e_info->status) &&
+			    (e_info->status & ~e_info->mask & PCI_ERR_COR_RCVR))
+				pci_lab_gpu_rxerr(e_info->dev[i]);
 			aer_print_error(e_info, i);
+		}
 	}
 	for (i = 0; i < e_info->error_dev_num && e_info->dev[i]; i++) {
 		if (aer_get_device_error_info(e_info, i))

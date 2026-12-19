@@ -17,6 +17,7 @@
 
 #include "portdrv.h"
 #include "../pci.h"
+#include "../lab-gpu-reversible.h"
 
 #define PCI_EXP_DPC_CTL_EN_MASK	(PCI_EXP_DPC_CTL_EN_FATAL | \
 				 PCI_EXP_DPC_CTL_EN_NONFATAL)
@@ -389,6 +390,9 @@ static irqreturn_t dpc_irq(int irq, void *context)
 
 	if (!(status & PCI_EXP_DPC_STATUS_INTERRUPT) || PCI_POSSIBLE_ERROR(status))
 		return IRQ_NONE;
+
+	if (status & PCI_EXP_DPC_STATUS_TRIGGER)
+		pci_lab_gpu_dpc(pdev);
 
 	pci_write_config_word(pdev, cap + PCI_EXP_DPC_STATUS,
 			      PCI_EXP_DPC_STATUS_INTERRUPT);

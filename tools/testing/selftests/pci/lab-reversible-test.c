@@ -25,6 +25,11 @@
 #define PCI_EXP_LNKCTL 0x10
 #define PCI_EXP_LNKCTL_LD 0x10
 #define PCI_EXP_LNKCTL_RL 0x20
+#define atomic64_set(p, v) (*(p) = (v))
+#define atomic_set_release atomic64_set
+#define atomic_read_acquire(p) (*(p))
+static int lab_dpc_closed, lab_pause_until;
+static bool fault_on_retrain;
 #define list_empty(p) (!*(p))
 #define list_for_each_entry_safe_reverse(d, t, head, member) \
 	for ((d) = *(head), (t) = (d) ? (d)->member : NULL; (d); (d) = (t))
@@ -93,6 +98,8 @@ static int pcie_capability_clear_word(struct pci_dev *p, int where, int mask)
 static bool pcie_wait_for_link(struct pci_dev *p, bool active)
 {
 	assert(p->lab_gpu_isolate);
+	if (active && fault_on_retrain)
+		lab_dpc_closed = 1;
 	return !active || training_ok;
 }
 
@@ -167,12 +174,18 @@ int main(void)
 	r.flags |= IORESOURCE_DISABLED;
 	assert(!lab_range_ok(&r, 4, SZ_32G, SZ_32G));
 
+	lab_dpc_closed = lab_pause_until = 1;
 	ready = false;
 	assert(lab_release(&port) == -ENOSPC && links == 0);
 	ready = true;
 	buses++;
 	assert(lab_release(&port) == -EINVAL && links == 0);
+	assert(lab_dpc_closed && lab_pause_until);
 	buses--;
+	fault_on_retrain = true;
+	assert(lab_release(&port) == -EIO && disabled && !scans);
+	assert(lab_dpc_closed && !lab_pause_until);
+	fault_on_retrain = false;
 	training_ok = false;
 	assert(lab_release(&port) == -EIO && disabled && !scans);
 	training_ok = true;
@@ -187,7 +200,10 @@ int main(void)
 	assert(port.lab_gpu_isolate && !bus.devices);
 	stage_error = 0;
 	assert(!lab_release(&port) && !disabled && !port.lab_gpu_isolate);
+	assert(!lab_dpc_closed);
+	lab_dpc_closed = 1;
 	assert(lab_release(&port) == -EBUSY && scans == 2);
+	assert(lab_dpc_closed);
 	assert(lab_isolate(&port) == -EBUSY && !disabled);
 	bus.devices = NULL;
 	assert(!lab_isolate(&port) && disabled && port.lab_gpu_isolate);

@@ -71,7 +71,7 @@ class Executor:
   log=self.run(['journalctl','-k','-b','--after-cursor='+self.r['kernel_log_cursor'],'--no-pager','-o','cat'],30,False)
   result=self.r['commands'][-1]
   assert result['rc']==0 or (result['rc']==1 and log=='-- No entries --' and not result['err'].strip()), 'Kernel journal query failed'
-  assert not re.search(r'NVRM: Xid|DPC: containment|Uncorrected|device recovery failed|RmInitAdapter.*fail|BUG:|Oops:|UBSAN:|WARNING: CPU:',log,re.I),log
+  assert not re.search(r'NVRM: Xid|DPC: containment|Uncorrected|device recovery failed|RmInitAdapter.*fail|BUG:|BUG uvm_gpu_chunk|Objects remaining on __kmem_cache_shutdown|Slab cache still has objects|Oops:|UBSAN:|WARNING: (?:CPU:|mm/sl(?:ub|ab_common)\.c:)',log,re.I),log
   errors=[line for line in log.splitlines() if re.search(r'I/O error',line,re.I)]
   if errors:
    # Managed workloads keep the original all-device I/O veto. GPU-only

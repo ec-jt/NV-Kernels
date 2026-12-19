@@ -19,6 +19,14 @@ class ExecutionGuards(unittest.TestCase):
   worker.start_kernel_log_window()
   with self.assertRaises(AssertionError):worker.check_kernel_log_window()
   self.assertIn('--after-cursor=s=abc;i=123',worker.run.call_args.args[0])
+ def test_uvm_slab_teardown_fails_validation(self):
+  worker=Executor.__new__(Executor)
+  worker.r={'kernel_log_cursor':'cursor','commands':[{'rc':0,'err':''}]}
+  for line in ('BUG uvm_gpu_chunk_5 (Tainted: G B W)', 'Objects remaining on __kmem_cache_shutdown()',
+               'kmem_cache_destroy uvm_gpu_chunk_5: Slab cache still has objects',
+               'WARNING: mm/slub.c:1227 at __kmem_cache_shutdown'):
+   worker.run=Mock(return_value=line)
+   with self.assertRaises(AssertionError):worker.check_kernel_log_window()
  def test_missing_cursor_refuses_hardware_window(self):
   worker=Executor.__new__(Executor);worker.r={};worker.save=Mock();worker.run=Mock(return_value='No journal cursor')
   with self.assertRaises(AssertionError):worker.start_kernel_log_window()

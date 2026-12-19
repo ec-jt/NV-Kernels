@@ -265,3 +265,31 @@ keep their original contexts, bindings and verified work through cleanup.
 Check fresh training on the returned endpoint and compare DMA owners at
 idle. Record a successful seven-GPU isolation separately if the endpoint
 never retrains. A missing management path leaves switch attribution open.
+
+### Rev3 trial for spontaneous loss
+
+The kernel reports admission state for function zero of the selected
+GB202 under the boot-selected reversible Switchtec port. A corrected
+receiver error pauses new GSP requests for 250 ms in the matched driver.
+The interval covers the previously observed 24.921 ms lead time. It is
+experimental. A corrected error alone cannot authorize removal. Local
+DPC closes admission until an explicit release verifies that the port is
+isolated, empty and has valid bus numbers and windows. A new DPC during
+retraining aborts publication. This cannot withdraw PCIe transactions
+already in flight. Root protection and completion timeouts remain enabled.
+
+The recovery selector separately recognizes the observed two-port DPC
+sequence. It requires the selected downstream event followed by exactly
+one enrolled root event within 500 ms, both corresponding Xid 79 reports
+within two seconds of the root event, both UUIDs missing, matching healthy
+survivors and switch management I/O failure. Ambiguous cases stay closed.
+This selects the existing whole-branch policy only where authorized.
+A continuity trial refuses any branch recovery, shared driver restart
+or reboot, including when both GPUs disappear.
+
+Run `python3 tools/testing/selftests/pci/lab-admission-test.py` and
+`python3 tools/testing/selftests/pci/lab-reversible-test.py` to exercise
+the admission and release decisions without hardware. A hardware pass
+requires an uncommanded loss, continuous unaffected clients, bounded
+local recovery and clean teardown. Allocator warnings now fail validation.
+A run with no loss establishes compatibility only.

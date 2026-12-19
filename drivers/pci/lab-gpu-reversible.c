@@ -7,6 +7,8 @@
 #include <linux/device/driver.h>
 #include <linux/hex.h>
 #include <linux/init.h>
+#include <linux/ktime.h>
+#include <linux/export.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include "pci.h"
@@ -70,6 +72,58 @@ static bool lab_path(struct pci_dev *port)
 	       pci_is_root_bus(root->bus) &&
 	       !pci_find_host_bridge(port->bus)->preserve_config;
 }
+
+/*
+ * This experiment has exactly one boot-pinned path. Keep no device pointer
+ * after removal. A corrected RxErr creates a short admission pause only.
+ * DPC permanently closes this generation. Clearing the DPC trigger in PCI
+ * core must not reopen an old RM device. Only an explicit empty-slot release
+ * can start a new generation. No PCI config reads in these fast paths.
+ */
+static atomic64_t lab_pause_until = ATOMIC64_INIT(0);
+static atomic_t lab_dpc_closed = ATOMIC_INIT(0);
+
+static bool lab_fault_port(struct pci_dev *port)
+{
+#ifdef CONFIG_PCIE_DPC
+	return port && lab_root[0] && port->vendor == 0x11f8 &&
+	       port->device == 0x4052 && !strcasecmp(pci_name(port), lab_port) &&
+	       port->dpc_cap;
+#else
+	return false;
+#endif
+}
+
+void pci_lab_gpu_rxerr(struct pci_dev *port)
+{
+	if (!lab_fault_port(port))
+		return;
+
+	atomic64_set(&lab_pause_until, ktime_get_ns() + 250 * NSEC_PER_MSEC);
+	dev_info_ratelimited(&port->dev, "LAB|GPU-REV RxErr admission pause 250ms\n");
+}
+
+void pci_lab_gpu_dpc(struct pci_dev *port)
+{
+	if (lab_fault_port(port))
+		atomic_set_release(&lab_dpc_closed, 1);
+}
+
+/* -1 unrelated, 0 open, 1 transient RxErr, 2 contained until replacement. */
+int pci_lab_gpu_fault_state(struct pci_dev *gpu)
+{
+	s64 until;
+
+	if (!gpu || gpu->vendor != PCI_VENDOR_ID_NVIDIA || gpu->device != 0x2b85 ||
+	    gpu->devfn || !lab_fault_port(pci_upstream_bridge(gpu)))
+		return -1;
+
+	until = atomic64_read(&lab_pause_until);
+	if (atomic_read_acquire(&lab_dpc_closed))
+		return 2;
+	return until && ktime_get_ns() < until;
+}
+EXPORT_SYMBOL_GPL(pci_lab_gpu_fault_state);
 
 static bool lab_target(struct pci_dev *port)
 {
@@ -253,6 +307,12 @@ static int lab_release(struct pci_dev *port)
 	    (u8)(buses >> 16) != bus->number)
 		return -EINVAL;
 
+	/* Empty, isolated, bus numbers verified. Arm before touching Link Disable
+	 * so any DPC racing retraining wins over this new generation.
+	 */
+	atomic64_set(&lab_pause_until, 0);
+	atomic_set_release(&lab_dpc_closed, 0);
+
 	/* Keep the software gate closed through link training and ID checks. */
 	ret = -EIO;
 	if (pcie_capability_clear_word(port, PCI_EXP_LNKCTL,
@@ -264,6 +324,10 @@ static int lab_release(struct pci_dev *port)
 	    !pci_bus_read_dev_vendor_id(bus, 1, &id, 1000) || id != 0x22e810de)
 		goto rollback;
 
+	if (atomic_read_acquire(&lab_dpc_closed)) {
+		ret = -EIO;
+		goto rollback;
+	}
 	port->lab_gpu_isolate = 0;
 	ret = lab_stage(port);
 	if (!ret)

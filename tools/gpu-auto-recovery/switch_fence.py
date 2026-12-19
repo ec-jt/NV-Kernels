@@ -216,6 +216,7 @@ def select(e, incident, now):
     vanished = set()
     sources = set()
     contained = set()
+    local_events, root_events, xid_events = set(), set(), set()
     xids = set()
     reports = set()
     for v in incident.get('trigger', []) + incident.get('recent_events', []):
@@ -233,12 +234,20 @@ def select(e, incident, now):
                 selected = e['switch_fence'].get('reversible_port')
                 if local and local[1].lower() == selected and selected in plan['ports']:
                     contained.add(selected)
+                    local_events.add((ts, msg))
+                elif local and not single and local[1].lower() == root and msg == (
+                        f'pcieport {root}: DPC: containment event, status:0x1f01: '
+                        'unmasked uncorrectable error detected'):
+                    # No explicit forwarded ERR_FATAL source. This indication
+                    # alone cannot authorize a reset, even with a missing pair.
+                    root_events.add(ts)
                 elif m and m[1].lower() == root:
                     sources.add(m[2].lower())
                 else:
                     return skip('Unrelated or ambiguous containment')
             for b in XID.findall(msg):
                 xids.add(b.lower() + '.0')
+                xid_events.add((b.lower() + '.0', ts))
         elif v.get('kind') in ('gpu_missing_from_nvml', 'gpu_recovery_requested'):
             u = v.get('uuid')
             if (v['kind'] == 'gpu_missing_from_nvml' and u in e.get('offline', {})
@@ -276,6 +285,27 @@ def select(e, incident, now):
         return plan
     status = incident.get('switch_status_after', {}).get(mgmt, {}).get('status', {})
     mailbox_lost = status.get('rc') == 1 and 'Input/output error' in status.get('err', '')
+    if root_events:
+        # Deduplicate overlap between trigger and recent_events. Match the
+        # observed local hardware DPC followed by a second root DPC, without
+        # interpreting a status word as a PCI transaction or a source ID.
+        if (len(root_events) != 1 or len(local_events) != 1 or sources
+                or not mailbox_lost or status.get('truncated')
+                or xids != targets or len(xid_events) != len(targets)
+                or any(g.get('recovery_action') != 'None' for g in visible.values())
+                or any(a != 'missing' or u not in lost for u, a in reports)):
+            return skip('Unrelated or ambiguous containment')
+        start, msg = next(iter(local_events))
+        parent = next(iter(root_events))
+        selected = e['switch_fence']['reversible_port']
+        if (msg != f'pcieport {selected}: DPC: containment event, status:0x0021: '
+                   'unmasked uncorrectable error detected'
+                or not 0 < parent - start <= 0.5
+                or not all(0 <= t - parent <= 2 for _, t in xid_events)):
+            return skip('Unrelated or ambiguous containment')
+        # branch() has checked both UUIDs, the GPU-only topology and every
+        # device on it. Reuse the enrolled pair policy, never an endpoint plan.
+        return plan
     endpoints = per_gpu(e) and all(
         e['gpus'][u]['bdf'] in vanished or (u, 'missing') in reports for u in lost)
     if not (disappeared <= vanished or endpoints or
@@ -348,6 +378,9 @@ def confirm(worker, plan):
                     and all(gpus[u]['action'] == 'None' for u in expected - {uuid}),
                     'GPU recovery request cleared or spread')
     else:
+        if plan['action'] == 'recover_switch':
+            require(all(g.get('action') == 'None' and g.get('width', 0) >= e['gpus'][u]['width']
+                        for u, g in gpus.items()), 'Survivor health or link width changed')
         confirm_pair(worker, plan)
     return gpus
 
