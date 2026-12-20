@@ -33,7 +33,38 @@ The subsequent [rev4m1 profiles](REV4.md#rev4m1-gpu-profiles) cover the
 two additional pairs in a separate build. On 20 December the read-only
 checks matched seven visible cards on each of the two new platforms
 and eight on a 5090 control host. Both closed ports on the older boots
-had only 2 MiB of prefetchable space. Neither hidden endpoint was tested.
+had only 2 MiB of prefetchable space. Both hidden endpoints were outside
+the scope of that read-only check.
+
+## Server27 rev4m1 cutover on 20 December 2026
+
+The [setup guide](REV4M1-SETUP.md) records the procedure. On the RTX 4090
+host the old boot isolated `0000:87:00.0`. The first drain stopped on the
+final idle check. During a later drain a Flux process remained after its
+shutdown handler reported success. Dispatch was restored on cancellation.
+The final drain verified zero workers and no GPU clients before requesting
+one normal reboot. No forced stop was issued by the operator.
+
+All eight expected UUIDs appeared at ×16. The returning endpoint
+`0000:88:00.0` passed the GPU and audio profile checks and both peer
+directions with `0000:89:00.0`. Eight CUDA round trips, four bidirectional
+peer checks and the four switch mailboxes passed. Validation saw no
+AER deltas. The GPU quarantine was archived after validation. SISC
+kept cards 0 through 6 and added card 7 alongside card 4 on `pcie-87`.
+Use the physical parent rather than adjacent card numbers to find peers.
+
+The saved default is `lab-recovery-rev4m1-507f9a7a`. The previous entry
+remains available. The trial verified the same kernel and arguments in
+one boot. The saved default has not been exercised by a second reboot.
+SISC reconnected with eight parking contexts, the recorder was current,
+and recovery armed with eight eligible ports, live-first recovery,
+automatic rearm, branch reconstruction and an unused attempt. The first
+tick succeeded. No spontaneous or injected loss occurred in this test.
+
+All four data mounts were read-write. The Ethernet volume service was
+active. The IPoIB unit failed to find an InfiniBand interface and the
+two reported interfaces were in Ethernet mode. Network and storage
+policy remained unchanged.
 
 ## Check AER before activating DPC
 

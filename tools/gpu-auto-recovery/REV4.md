@@ -32,7 +32,8 @@ later live release, review `lab_gpu_reversible` and verify the reserved
 windows and ancestor forwarding before starting work. A normal isolated
 boot with undersized windows cannot safely grow them during recovery.
 
-The 5070 Ti and 4090 profiles are candidates for a supervised boot test.
+The 4090 passed a supervised eight-GPU boot on Server27. The 5070 Ti
+still needs a hardware trial. Follow the [rev4m1 setup guide](REV4M1-SETUP.md).
 Check all eight positions against recorded identities, then run the GPU
 and bidirectional sibling tests below. Preserve separate storage holds.
 No claim of natural link-loss containment follows from a profile match.
