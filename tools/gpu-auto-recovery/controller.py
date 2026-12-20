@@ -92,6 +92,9 @@ def enrollment(new_attempt=False,after_boot=False):
   e['switch_fence']={**config['switch_fence'],'config_sha256':sf.digest(CONFIG)}
   sf.check_retained(e['switch_fence'],gpus,snapshot)
   sf.validate_branches(e)
+  if 'guarded_ports' in e['switch_fence'] or 'branch_rebuild' in e['switch_fence']:
+   from branch_recovery import verify_enrollment
+   verify_enrollment(e)
  if config.get('persist_failed_isolation'):
   from boot_isolation import snapshot as boot_snapshot
   e['boot_isolation']=boot_snapshot(config)

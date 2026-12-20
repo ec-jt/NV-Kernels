@@ -89,7 +89,13 @@ class Reversible(unittest.TestCase):
             self.w.unload_driver.assert_not_called()
             self.w.write.assert_not_called()
 
+    def enroll_pair(self):
+        bdf = self.e['gpus']['gpu0']['bdf']
+        self.e['pci'][bdf].update(vendor='0x10de', device='0x2b85')
+        self.e['pci'][bdf[:-1] + '1'] = dict(vendor='0x10de', device='0x22e8')
+
     def test_rollback_verified_before_fencing(self):
+        self.enroll_pair()
         def fail(*args):
             self.w.r['commands'].append(dict(rc=1, err='[Errno 5] Input/output error'))
             raise RuntimeError('link')
@@ -101,6 +107,7 @@ class Reversible(unittest.TestCase):
             self.assertEqual(len(self.w.r['commands']), 1)
 
     def test_no_blind_retry_on_timeout(self):
+        self.enroll_pair()
         self.w.r['commands'] = [dict(rc=124)]
         with patch.object(rev, 'control', return_value=self.ctl), \
                 patch.object(rev, 'empty', return_value=True), patch.object(rev, 'write', side_effect=RuntimeError):
@@ -144,10 +151,57 @@ class Reversible(unittest.TestCase):
             self.w.unload_driver.assert_not_called()
 
     def test_staged_release_verifies_both_functions_before_rebind(self):
+        self.check_release('0x2b85', '0x22e8')
+
+    def test_release_5070_ti(self):
+        self.check_release('0x2c05', '0x22e9')
+
+    def test_release_4090(self):
+        self.check_release('0x2684', '0x22ba')
+
+    def test_exact_bar_profiles(self):
+        from test_resources import resources
+        bdf = '0000:04:00.0'
+        for model, audio, bar0, bar1 in [('0x2b85', '0x22e8', 64, 32),
+                                         ('0x2c05', '0x22e9', 64, 16),
+                                         ('0x2684', '0x22ba', 16, 32)]:
+            gpu = {'vendor': '0x10de', 'device': model, 'class': '0x030000'}
+            sound = {'vendor': '0x10de', 'device': audio, 'class': '0x040300'}
+            devices = {bdf: gpu, '0000:04:00.1': sound}
+            for start, m, g, flags in [(1 << 30, bar0, bar1, 0x2200),
+                                       (1 << 30, 8, bar1, 0x2200),
+                                       (1 << 30, bar0, 48 - bar1, 0x2200),
+                                       ((1 << 30) + 1, bar0, bar1, 0x2200),
+                                       (1 << 30, bar0, bar1, 0x200)]:
+                gpu['resource'] = resources((start, start + (m << 20) - 1, 0x200),
+                                            (64 << 30, ((64 + g) << 30) - 1, flags))
+                if (start, m, g, flags) == (1 << 30, bar0, bar1, 0x2200):
+                    self.assertEqual(rev.verify_profile(devices, bdf), (model, audio))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'BAR profile'):
+                        rev.verify_profile(devices, bdf)
+
+    def test_wrong_enrollment_refused_before_link_write(self):
+        self.enroll_pair()
+        bdf = self.e['gpus']['gpu0']['bdf']
+        with patch.object(rev, 'write') as write:
+            for model in ('0x2684', '0x2c05', '0x2b87'):
+                self.e['pci'][bdf]['device'] = model
+                with self.assertRaisesRegex(ValueError, 'GPU/audio pair'):
+                    rev.release_once(self.w, 'gpu0', True)
+            self.assertNotIn('release_attempt', self.w.r)
+            write.assert_not_called()
+
+    def test_different_supported_model_after_scan_is_not_bound(self):
+        with self.assertRaisesRegex(ValueError, 'Staged function mismatch'):
+            self.check_release('0x2684', '0x22ba', swap=True)
+        self.w.resource_check.assert_not_called()
+
+    def check_release(self, model, sound, swap=False):
         bdf = self.e['gpus']['gpu0']['bdf']
         audio = bdf[:-1] + '1'
         self.device((self.root / self.port).resolve(), audio, '0x10de', '0x040300')
-        for name, ident in ((bdf, '0x2b85'), (audio, '0x22e8')):
+        for name, ident in ((bdf, model), (audio, sound)):
             (self.root / name / 'device').write_text(ident)
             (self.root / name / 'driver_override').write_text(rev.STAGED)
         self.e['pci'] = executor.pci()
@@ -158,6 +212,9 @@ class Reversible(unittest.TestCase):
             operations.append((path.name, value))
             if value == 'release':
                 self.ctl.write_text('released')
+                if swap:
+                    (self.root / bdf / 'device').write_text('0x2c05')
+                    (self.root / audio / 'device').write_text('0x22e9')
             elif path.name == 'bind':
                 w.resource_check.assert_called_once()
             else:

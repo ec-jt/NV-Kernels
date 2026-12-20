@@ -71,7 +71,7 @@ class Executor:
   log=self.run(['journalctl','-k','-b','--after-cursor='+self.r['kernel_log_cursor'],'--no-pager','-o','cat'],30,False)
   result=self.r['commands'][-1]
   assert result['rc']==0 or (result['rc']==1 and log=='-- No entries --' and not result['err'].strip()), 'Kernel journal query failed'
-  assert not re.search(r'NVRM: Xid|DPC: containment|Uncorrected|device recovery failed|RmInitAdapter.*fail|BUG:|BUG uvm_gpu_chunk|Objects remaining on __kmem_cache_shutdown|Slab cache still has objects|Oops:|UBSAN:|WARNING: (?:CPU:|mm/sl(?:ub|ab_common)\.c:)',log,re.I),log
+  assert not re.search(r'LAB_REBOOT required=1|NVRM: Xid|DPC: containment|Uncorrected|device recovery failed|RmInitAdapter.*fail|BUG:|BUG uvm_gpu_chunk|Objects remaining on __kmem_cache_shutdown|Slab cache still has objects|Oops:|UBSAN:|WARNING: (?:CPU:|mm/sl(?:ub|ab_common)\.c:)',log,re.I),log
   errors=[line for line in log.splitlines() if re.search(r'I/O error',line,re.I)]
   if errors:
    # Managed workloads keep the original all-device I/O veto. GPU-only
@@ -379,7 +379,7 @@ class Executor:
   assert all(x['bdf']==self.e['gpus'][u]['bdf'] and x['width']>=self.e['gpus'][u]['width'] for u,x in g.items())
   self.resource_check(g);before=aer();self.r['validation_started']=time.time();self.r['cuda_tests']=[];self.save()
   for u,x in g.items():
-   result=json.loads(self.run(['python3','-c',roundtrip,x['bdf']]+([u] if independent else []),35))
+   result=json.loads(self.run(['python3','-c',roundtrip,x['bdf']]+([u] if independent or self.r.get('branch_driver_kept') else []),35))
    assert result['passed'] is True and result['bdf']==x['bdf']
    self.r['cuda_tests'].append(result)
   self.r['peer_tests']=[]

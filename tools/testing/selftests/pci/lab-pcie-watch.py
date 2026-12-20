@@ -19,13 +19,13 @@ import subprocess
 import threading
 import time
 
-VERSION = "1.2"
+VERSION = "1.3"
 BDF = re.compile(r"\b[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]\b")
-FAULT = re.compile(r"NVRM:.*(?:Xid|fallen|RmInitAdapter|GPU.*lost)|PCIe Bus Error|"
+FAULT = re.compile(r"NVRM:.*(?:Xid|fallen|RmInitAdapter|GPU.*lost|LAB_REBOOT)|LAB_REBOOT|LAB\|GPU-REV RxErr|PCIe Bus Error|"
                    r"AER:.*(?:error|fail|received|recover)|DPC:.*(?:containment|fail)|"
                    r"pciehp.*(?:Link Down|Card not present)|"
                    r"\b(?:RxErr|BadTLP|BadDLLP|ReplayTimerTimeout|ReplayNumRollover)\b", re.I)
-SEVERE = re.compile(r"Xid|fallen|GPU.*lost|Uncorrect|Fatal|containment|Link Down|Card not present", re.I)
+SEVERE = re.compile(r"LAB_REBOOT required=1|Xid|fallen|GPU.*lost|Uncorrect|Fatal|containment|Link Down|Card not present", re.I)
 ROOT = Path("/sys/bus/pci/devices")
 NOTE = ("Reporting/containment ports locate a fault domain, not a proven defective component. "
         "GPU UUID follows the GPU; BDFs and switchtec numbers are boot-specific. "

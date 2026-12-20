@@ -29,6 +29,10 @@ def main():
     header = (PCI / "lab-gpu-reversible.h").read_text()
     defs = [line for line in header.splitlines() if line.startswith("#define LAB_GPU_")]
     stages = function(source, "lab_stage")
+    profiles = source[source.index("struct lab_gpu_profile {"):source.index("/* -1 unrelated")]
+    assert "dev->device == profile->gpu" in stages and "dev->device == profile->audio" in stages
+    assert "PCI_BRIDGE_MEM_WINDOW, profile->bar0" in stages
+    assert "PCI_BRIDGE_PREF_MEM_WINDOW, profile->bar1" in stages
     assert stages.index("driver_set_override") < stages.index("pci_bus_add_devices")
     assert stages.index("lab_bar(") < stages.index("pci_bus_add_devices")
     assert "pci_assign_unassigned_bridge_resources" not in source
@@ -44,6 +48,7 @@ def main():
         function(source, name) for name in ("lab_valid_bdf", "lab_gpu_reversible_setup",
                                              "lab_range_ok", "lab_isolate", "lab_release")]
     harness = (HERE / "lab-reversible-test.c").read_text()
+    harness = harness.replace("/* PROFILES */", profiles)
     with tempfile.TemporaryDirectory() as d:
         cfile, exe = Path(d) / "test.c", Path(d) / "test"
         cfile.write_text(harness.replace("/* KERNEL */", "\n".join(defs + body)))

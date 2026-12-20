@@ -228,11 +228,16 @@ def select(e, incident, now):
             continue
         if v.get('kind') == 'kernel':
             msg = v.get('message', '')
+            if e['switch_fence'].get('branch_rebuild') and 'LAB_REBOOT required=1' in msg:
+                return dict(action='hold', reason='NVIDIA requested OS reboot')
             if 'DPC: containment' in msg:
                 m = DPC.search(msg)
                 local = LOCAL_DPC.fullmatch(msg)
                 selected = e['switch_fence'].get('reversible_port')
-                if local and local[1].lower() == selected and selected in plan['ports']:
+                guarded = e['switch_fence'].get('guarded_ports', [])
+                if (local and local[1].lower() in plan['ports'] and
+                        (local[1].lower() == selected or local[1].lower() in guarded)):
+                    selected = local[1].lower()
                     contained.add(selected)
                     local_events.add((ts, msg))
                 elif local and not single and local[1].lower() == root and msg == (
@@ -285,6 +290,14 @@ def select(e, incident, now):
         return plan
     status = incident.get('switch_status_after', {}).get(mgmt, {}).get('status', {})
     mailbox_lost = status.get('rc') == 1 and 'Input/output error' in status.get('err', '')
+    if e['switch_fence'].get('branch_rebuild') is True:
+        if (xids != targets or not mailbox_lost or status.get('truncated')
+                or len(contained) > 1 or (sources and contained and sources != contained)
+                or not (root_events or len(sources) == 1 and sources <= set(plan['ports']))
+                or any(g.get('recovery_action') != 'None' for g in visible.values())
+                or any(a not in ('missing', 'None') for _, a in reports)):
+            return dict(action='hold', reason='Branch reconstruction requires two Xid 79 losses, '
+                        'a root event, failed mailbox and healthy survivors')
     if root_events:
         # Deduplicate overlap between trigger and recent_events. Match the
         # observed local hardware DPC followed by a second root DPC, without
@@ -295,9 +308,11 @@ def select(e, incident, now):
                 or any(g.get('recovery_action') != 'None' for g in visible.values())
                 or any(a != 'missing' or u not in lost for u, a in reports)):
             return skip('Unrelated or ambiguous containment')
+        if len(contained) != 1:
+            return skip('Ambiguous downstream ports')
         start, msg = next(iter(local_events))
         parent = next(iter(root_events))
-        selected = e['switch_fence']['reversible_port']
+        selected, = contained
         if (msg != f'pcieport {selected}: DPC: containment event, status:0x0021: '
                    'unmasked uncorrectable error detected'
                 or not 0 < parent - start <= 0.5
@@ -506,6 +521,9 @@ def execute(worker, recheck, consume, enrollment):
     if 'LAB_GPU_CONTEXT_TRIAL' in os.environ:
         from continuity import recover
         return recover(worker, recheck, consume, enrollment, os.environ['LAB_GPU_CONTEXT_TRIAL'])
+    if plan['action'] == 'recover_switch' and e['switch_fence'].get('branch_rebuild') is True:
+        from branch_recovery import recover
+        return recover(worker, recheck, consume, enrollment)
     if plan['action'] in ('recover_switch', 'recover_gpu'):
         from live_switch import recover
         return recover(worker, recheck, consume, enrollment)

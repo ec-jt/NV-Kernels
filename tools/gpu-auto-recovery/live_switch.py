@@ -12,6 +12,7 @@ import switch_fence as sf
 from executor import Executor, ROOT, STATE, pci, read
 from switch_fence import require
 
+MODULE = Path('/sys/module')
 SISC = 'sisc-node.service'
 DOCKER = ('docker.service', 'docker.socket')
 GROUPS = ('/system.slice/' + SISC, '/sisc.slice/' + SISC)
@@ -199,7 +200,7 @@ def preflight(w, containers, services):
         require(set(props['DropInPaths'].split()) == set(pins) and
                 all(sf.digest(p) == v for p, v in pins.items()), 'SISC overrides changed')
     require(sf.digest(e['peer_check']) == e['peer_sha256'], 'Peer checker changed')
-    require(not any(Path('/sys/module', m).exists() for m in ('nvidia_drm', 'nvidia_modeset')),
+    require(not any((MODULE / m).exists() for m in ('nvidia_drm', 'nvidia_modeset')),
             'Display driver present')
     check_reset_support(e, w.plan)
     spec = e['switch_fence']
@@ -249,26 +250,33 @@ def checked_tree(w, *, unloaded=False):
             require(row['driver'] in (None, 'switchtec' if b == p['management'] else 'pcieport'),
                     'Unexpected bridge driver: ' + b)
     if unloaded:
-        require(not Path('/sys/module/nvidia').exists(), 'NVIDIA loaded during rebuild')
+        require(not (MODULE / 'nvidia').exists(), 'NVIDIA loaded during rebuild')
     return allowed & set(now)
 
 
-def rebuild(w):
+def rebuild(w, *, continuity=None):
     """Return False only for a down link or a demonstrably incomplete branch."""
+    def check():
+        if continuity is not None:
+            continuity.check(w)
+        return checked_tree(w, unloaded=continuity is None)
+
     p = w.plan
     root = ROOT / p['root_port']
     bus = int(p['upstream'][5:7], 16)
     require(bus and p['upstream'][:4] == root.name[:4], 'Invalid secondary bus')
     require(not w.r.get('branch_reset_count'), 'Reset already attempted')
     w.phase('rebuilding_switch')
-    checked_tree(w, unloaded=True)
+    check()
     sf.confirm_pair(w, p)
     w.r['hardware_recovery_started'] = True
     w.save()
     for b in (p['upstream'], p['management']):
-        if b in checked_tree(w, unloaded=True):
+        if b in check():
+            if continuity is not None:
+                continuity.before_remove(w, b)
             w.write(ROOT / b / 'remove')
-    require(not checked_tree(w, unloaded=True), 'Unexpected remaining devices')
+    require(not check(), 'Unexpected remaining devices')
     w.r['branch_reset_count'] = 1
     w.save()
     try:
@@ -281,7 +289,7 @@ def rebuild(w):
             raise
         w.r['reset_io_error'] = True
     time.sleep(3)
-    present = checked_tree(w, unloaded=True)
+    present = check()
     width = read(root / 'current_link_width')
     if width == '0':
         require(not present, 'Contradictory link and device state')
@@ -291,9 +299,11 @@ def rebuild(w):
         config = f.read(64)
     require(len(config) == 64 and config[0x19] == bus, 'Secondary bus changed')
     if not present:
+        if continuity is not None:
+            require(not check(), 'Branch reappeared before rescan')
         w.write(Path('/sys/class/pci_bus') / p['upstream'][:7] / 'rescan')
     w.run(['udevadm', 'settle', '--timeout=30'], 35)
-    present = checked_tree(w, unloaded=True)
+    present = check()
     required = [p['upstream']] + p['ports'] + p['quarantine_gpu_bdfs']
     if any(b not in present or sf.unreachable(b) for b in required):
         return False

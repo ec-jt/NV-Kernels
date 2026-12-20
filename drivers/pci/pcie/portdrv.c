@@ -9,6 +9,7 @@
 #include <linux/bitfield.h>
 #include <linux/dmi.h>
 #include <linux/init.h>
+#include <linux/hex.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/kernel.h>
@@ -211,21 +212,59 @@ intx_irq:
  * The AER service only binds to roots/RCECs.  A switch port can have
  * native AER reporting and a DPC interrupt without that service.
  */
-static char lab_switchtec_dpc_bdf[sizeof("0000:00:00.0")] __ro_after_init;
+static char lab_switchtec_dpc_bdf[8][sizeof("0000:00:00.0")] __ro_after_init;
+static unsigned int lab_switchtec_dpc_count __ro_after_init;
 static bool lab_switchtec_dpc_invalid __ro_after_init;
+
+static bool __init lab_dpc_name(const char *s)
+{
+	unsigned int i;
+
+	if (strlen(s) != 12 || s[4] != ':' || s[7] != ':' ||
+	    s[10] != '.' || s[8] > '1' || s[11] > '7')
+		return false;
+	for (i = 0; i < 12; i++)
+		if (i != 4 && i != 7 && i != 10 && hex_to_bin(s[i]) < 0)
+			return false;
+	return true;
+}
+
+static bool lab_dpc_selected(const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < lab_switchtec_dpc_count; i++)
+		if (!strcasecmp(name, lab_switchtec_dpc_bdf[i]))
+			return true;
+	return false;
+}
 
 static int __init lab_switchtec_dpc_setup(char *str)
 {
-	/* Compare against the complete canonical PCI name at probe time. */
-	if (!str || strlen(str) != sizeof(lab_switchtec_dpc_bdf) - 1 ||
-	    lab_switchtec_dpc_bdf[0] || lab_switchtec_dpc_invalid) {
-		lab_switchtec_dpc_invalid = true;
-		lab_switchtec_dpc_bdf[0] = '\0';
-		pr_warn("LAB|DPC invalid or repeated selector, opt-in disabled\n");
-		return 1;
+	const char *p = str;
+	char name[13];
+
+	if (!p || lab_switchtec_dpc_count || lab_switchtec_dpc_invalid)
+		goto invalid;
+
+	for (;;) {
+		if (lab_switchtec_dpc_count == ARRAY_SIZE(lab_switchtec_dpc_bdf) ||
+		    strcspn(p, ",") != sizeof(name) - 1)
+			goto invalid;
+		memcpy(name, p, 12);
+		name[12] = '\0';
+		if (!lab_dpc_name(name) || lab_dpc_selected(name))
+			goto invalid;
+		memcpy(lab_switchtec_dpc_bdf[lab_switchtec_dpc_count++], name, sizeof(name));
+		if (!p[12])
+			return 1;
+		p += 13;
 	}
 
-	strscpy(lab_switchtec_dpc_bdf, str, sizeof(lab_switchtec_dpc_bdf));
+invalid:
+	lab_switchtec_dpc_count = 0;
+	lab_switchtec_dpc_invalid = true;
+	pr_warn("LAB|DPC invalid or repeated selector, opt-in disabled\n");
 	return 1;
 }
 __setup("lab_switchtec_dpc=", lab_switchtec_dpc_setup);
@@ -235,8 +274,7 @@ static bool lab_switchtec_dpc_port(struct pci_dev *dev)
 	struct pci_dev *usp, *root;
 	u32 link;
 
-	if (!IS_ENABLED(CONFIG_PCIE_DPC) || !lab_switchtec_dpc_bdf[0] ||
-	    strcasecmp(pci_name(dev), lab_switchtec_dpc_bdf))
+	if (!IS_ENABLED(CONFIG_PCIE_DPC) || !lab_dpc_selected(pci_name(dev)))
 		return false;
 
 	if (!dmi_match(DMI_SYS_VENDOR, "GIGABYTE") ||
@@ -264,6 +302,7 @@ static bool lab_switchtec_dpc_port(struct pci_dev *dev)
 	    FIELD_GET(PCI_EXP_LNKCAP_MLW, link) != 16)
 		return false;
 
+	pci_lab_gpu_arm(dev, root);
 	pci_info(dev, "LAB|DPC selected for native service under %s\n",
 		 pci_name(root));
 	return true;
@@ -328,8 +367,8 @@ static int get_port_device_capability(struct pci_dev *dev)
 	 */
 	if (pci_find_ext_capability(dev, PCI_EXT_CAP_ID_DPC) &&
 	    pci_aer_available() &&
-	    (pcie_ports_dpc_native || (services & PCIE_PORT_SERVICE_AER) ||
-	     lab_switchtec_dpc_port(dev)))
+	    (lab_switchtec_dpc_port(dev) || pcie_ports_dpc_native ||
+	     (services & PCIE_PORT_SERVICE_AER)))
 		services |= PCIE_PORT_SERVICE_DPC;
 
 	/* Enable bandwidth control if more than one speed is supported. */

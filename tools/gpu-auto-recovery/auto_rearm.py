@@ -229,6 +229,9 @@ def final_check(c, e, result):
                                      g['bdf'], u], 45))
         require(transfer['passed'] is True and transfer['bdf'] == g['bdf'], 'CUDA check failed')
     w.check_kernel_log_window()
+    if 'guarded_ports' in e['switch_fence']:
+        from branch_recovery import verify_enrollment
+        verify_enrollment(e)
     w.r['passed'] = True
     w.phase('rearm_validated')
     return str(w.w)

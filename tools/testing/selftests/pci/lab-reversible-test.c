@@ -13,6 +13,10 @@
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define strscpy(d, s, n) snprintf(d, n, "%s", s)
 #define SZ_1M (1ULL << 20)
+#define SZ_16M (16 * SZ_1M)
+#define SZ_16G (16384 * SZ_1M)
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define PCI_VENDOR_ID_NVIDIA 0x10de
 #define SZ_64M (64 * SZ_1M)
 #define SZ_256M (256 * SZ_1M)
 #define SZ_32G (32768 * SZ_1M)
@@ -28,7 +32,8 @@
 #define atomic64_set(p, v) (*(p) = (v))
 #define atomic_set_release atomic64_set
 #define atomic_read_acquire(p) (*(p))
-static int lab_dpc_closed, lab_pause_until;
+#define lab_fault_port(p) true
+#define lab_branch_closed(p) false
 static bool fault_on_retrain;
 #define list_empty(p) (!*(p))
 #define list_for_each_entry_safe_reverse(d, t, head, member) \
@@ -51,6 +56,7 @@ struct pci_dev {
 	struct pci_bus *bus, *subordinate;
 	struct pci_dev *bus_list;
 	bool lab_gpu_isolate, added;
+	int lab_pause_until, lab_dpc_closed;
 	struct { void *driver; } dev;
 };
 
@@ -99,14 +105,17 @@ static bool pcie_wait_for_link(struct pci_dev *p, bool active)
 {
 	assert(p->lab_gpu_isolate);
 	if (active && fault_on_retrain)
-		lab_dpc_closed = 1;
+		port.lab_dpc_closed = 1;
 	return !active || training_ok;
 }
+
+/* PROFILES */
+static u32 gpu_id = 0x2b8510de, audio_id = 0x22e810de;
 
 static bool pci_bus_read_dev_vendor_id(struct pci_bus *b, int n, u32 *id, int timeout)
 {
 	assert(b == &bus && !disabled && port.lab_gpu_isolate && timeout == 1000);
-	*id = n ? (bad_audio ? 0 : 0x22e810de) : (wrong_id ? 0 : 0x2b8510de);
+	*id = n ? (bad_audio ? 0 : audio_id) : (wrong_id ? 0 : gpu_id);
 	return true;
 }
 
@@ -123,8 +132,11 @@ static int pci_save_state(struct pci_dev *p)
 	return 0;
 }
 
-static int lab_stage(struct pci_dev *p)
+static int lab_stage(struct pci_dev *p, const struct lab_gpu_profile *profile)
 {
+	assert(profile->gpu == gpu_id >> 16 && profile->audio == audio_id >> 16);
+	assert(profile->bar0 == (profile->gpu == 0x2684 ? SZ_16M : SZ_64M));
+	assert(profile->bar1 == (profile->gpu == 0x2c05 ? SZ_16G : SZ_32G));
 	assert(!p->lab_gpu_isolate && !disabled);
 	scans++;
 	bus.devices = &endpoint;
@@ -174,17 +186,17 @@ int main(void)
 	r.flags |= IORESOURCE_DISABLED;
 	assert(!lab_range_ok(&r, 4, SZ_32G, SZ_32G));
 
-	lab_dpc_closed = lab_pause_until = 1;
+	port.lab_dpc_closed = port.lab_pause_until = 1;
 	ready = false;
 	assert(lab_release(&port) == -ENOSPC && links == 0);
 	ready = true;
 	buses++;
 	assert(lab_release(&port) == -EINVAL && links == 0);
-	assert(lab_dpc_closed && lab_pause_until);
+	assert(port.lab_dpc_closed && port.lab_pause_until);
 	buses--;
 	fault_on_retrain = true;
 	assert(lab_release(&port) == -EIO && disabled && !scans);
-	assert(lab_dpc_closed && !lab_pause_until);
+	assert(port.lab_dpc_closed && !port.lab_pause_until);
 	fault_on_retrain = false;
 	training_ok = false;
 	assert(lab_release(&port) == -EIO && disabled && !scans);
@@ -200,13 +212,25 @@ int main(void)
 	assert(port.lab_gpu_isolate && !bus.devices);
 	stage_error = 0;
 	assert(!lab_release(&port) && !disabled && !port.lab_gpu_isolate);
-	assert(!lab_dpc_closed);
-	lab_dpc_closed = 1;
+	assert(!port.lab_dpc_closed);
+	port.lab_dpc_closed = 1;
 	assert(lab_release(&port) == -EBUSY && scans == 2);
-	assert(lab_dpc_closed);
+	assert(port.lab_dpc_closed);
 	assert(lab_isolate(&port) == -EBUSY && !disabled);
 	bus.devices = NULL;
 	assert(!lab_isolate(&port) && disabled && port.lab_gpu_isolate);
+	gpu_id = 0x2b8710de;
+	assert(lab_release(&port) == -ENODEV && disabled && scans == 2);
+	gpu_id = 0x2c0510de;
+	assert(lab_release(&port) == -ENODEV && disabled && scans == 2);
+	audio_id = 0x22e910de;
+	assert(!lab_release(&port) && scans == 3);
+	bus.devices = NULL;
+	assert(!lab_isolate(&port) && disabled);
+	gpu_id = 0x268410de;
+	assert(lab_release(&port) == -ENODEV && disabled && scans == 3);
+	audio_id = 0x22ba10de;
+	assert(!lab_release(&port) && scans == 4);
 	puts("PASS: reservation, isolation guards, failure rollback and live release");
 	return 0;
 }

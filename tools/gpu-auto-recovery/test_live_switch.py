@@ -16,6 +16,7 @@ class LiveTests(unittest.TestCase):
     def setUp(self):
         fixtures.SwitchTests.setUp(self)
         for obj, name, value in [(live, 'ROOT', self.root), (live, 'STATE', self.state),
+                                 (live, 'MODULE', self.tmp / 'mock-module'),
                                  (live.time, 'sleep', Mock())]:
             p = patch.object(obj, name, value)
             p.start()
@@ -66,6 +67,12 @@ class LiveTests(unittest.TestCase):
                 (d / 'config').write_bytes(b'\x01' * 64)
         else:
             self.fail(str(path))
+
+    def test_legacy_rebuild_still_requires_unloaded_driver(self):
+        (live.MODULE / 'nvidia').mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'NVIDIA loaded during rebuild'):
+            live.rebuild(self.w)
+        self.assertFalse(self.operations)
 
     def test_full_recovery_resets_once_without_pin(self):
         self.w.gpu.return_value = self.full

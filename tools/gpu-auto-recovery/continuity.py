@@ -65,7 +65,9 @@ def driver(m):
                 and sf.digest(path / 'notes/.note.gnu.build-id') == m['modules'][name]['sha256'],
                 'Driver incarnation changed')
     target = m['target'] + '@' + m['bdf'] + '/' + m['port']
-    require(read(base / 'nvidia_uvm/parameters/uvm_lab_loss_target') == target, 'Missing UVM containment')
+    targets = read(base / 'nvidia_uvm/parameters/uvm_lab_loss_target').split(',')
+    require(targets == m.get('uvm_targets', [target]) and targets.count(target) == 1,
+            'Missing UVM containment')
 
 
 def progress(job):

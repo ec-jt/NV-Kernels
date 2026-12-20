@@ -8,10 +8,39 @@ from pathlib import Path
 
 import live_switch as live
 import switch_fence as sf
-from executor import ROOT, read
+from executor import ROOT, assigned, read
 from switch_fence import require
 
 STAGED = 'lab-gpu-staged'
+# Match lab_gpu_lookup(). Entries give audio ID, BAR0 bytes and BAR1 bytes.
+PROFILES = {
+    '0x2b85': ('0x22e8', 64 << 20, 32 << 30),
+    '0x2c05': ('0x22e9', 64 << 20, 16 << 30),
+    '0x2684': ('0x22ba', 16 << 20, 32 << 30),
+}
+
+
+def enrolled_pair(devices, bdf):
+    audio = bdf[:-1] + '1'
+    require(bdf.endswith(':00.0') and bdf in devices and audio in devices,
+            'Missing GPU or audio function')
+    model = devices[bdf]['device']
+    require(model in PROFILES and devices[bdf]['vendor'] == devices[audio]['vendor'] == '0x10de'
+            and devices[audio]['device'] == PROFILES[model][0], 'Unrecognized enrolled GPU/audio pair')
+    return model, PROFILES[model][0]
+
+
+def verify_profile(devices, bdf):
+    model, sound = enrolled_pair(devices, bdf)
+    audio = bdf[:-1] + '1'
+    require(devices[bdf]['class'].startswith('0x03') and devices[audio]['class'] == '0x040300',
+            'Unexpected GPU or audio class')
+    _, bar0, bar1 = PROFILES[model]
+    for i, size in enumerate((bar0, bar1)):
+        bar = tuple(int(x, 16) for x in devices[bdf]['resource'].splitlines()[i].split())
+        require(assigned(bar) and bar[1] - bar[0] + 1 == size and bar[0] % size == 0
+                and bool(bar[2] & 0x2000) == bool(i), 'Unexpected GPU BAR profile')
+    return model, sound
 
 
 def selected(w):
@@ -45,7 +74,12 @@ def control(w, u):
     path = ROOT / port
     flags = read('/proc/cmdline').split()
     for key in ('lab_gpu_isolate=', 'lab_gpu_reversible=', 'lab_switchtec_dpc='):
-        require([f for f in flags if f.startswith(key)] == [key + port], 'Wrong boot policy')
+        if key == 'lab_switchtec_dpc=' and 'guarded_ports' in w.e['switch_fence']:
+            ports = w.e['switch_fence']['guarded_ports']
+            require(port in ports and [f for f in flags if f.startswith(key)] ==
+                    [key + ','.join(ports)], 'Wrong DPC port selection')
+        else:
+            require([f for f in flags if f.startswith(key)] == [key + port], 'Wrong boot policy')
     require((path / 'lab_gpu_isolation').is_file() and w.config_valid(port)
             and str(path.resolve()) == w.e['pci'][port]['path']
             and (path / 'driver').resolve().name == 'pcieport'
@@ -83,6 +117,7 @@ def release_once(w, u, loaded):
     g = w.e['gpus'][u]
     b, port = g['bdf'], g['port']
     audio = b[:-1] + '1'
+    model, sound = enrolled_pair(w.e['pci'], b)
     ctl = control(w, u)
     require(not w.r.get('release_attempt') and read(ctl) == 'isolated' and empty(w, port),
             'Retry spent or gate not closed')
@@ -103,7 +138,7 @@ def release_once(w, u, loaded):
     w.run(['udevadm', 'settle', '--timeout=30'], 35)
     require(read(ctl) == 'released' and children(port) == {b, audio}
             and read(ROOT / port / 'current_link_width') == '16', 'Incomplete release')
-    for name, device in ((b, '0x2b85'), (audio, '0x22e8')):
+    for name, device in ((b, model), (audio, sound)):
         path = ROOT / name
         row = w.e['pci'][name]
         require(str(path.resolve()) == row['path'] and read(path / 'vendor') == '0x10de'

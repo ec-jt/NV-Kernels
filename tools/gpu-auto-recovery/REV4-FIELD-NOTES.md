@@ -20,7 +20,7 @@ GRUB entry, one-time selection and effective command line.
 | Link down with no isolation argument | Check the downstream and root ports, recorded UUID, power and switch state. Never infer the missing device from a sibling or a GPU index. |
 | Unresolved hold, unknown identity or changed registration | Preserve the hold and recovery history. Resolve the mismatch before attempting activation. |
 
-The candidate's guard and UVM opt-in require NVIDIA `10de:2b85`.
+The original 19 December candidate's guard and UVM opt-in require NVIDIA `10de:2b85`.
 Reversible release additionally checks audio `10de:22e8`, a 32 GiB BAR1,
 the other BARs, a full-width link and forwarding through every ancestor.
 Confirm that the isolated bridge reserved its windows on the trial boot.
@@ -28,6 +28,12 @@ The earlier ReBAR sizing quirk supports more hardware than this path.
 A seven-card RTX 5070 Ti host had `2c05/22e9` and 16 GiB BAR1 on each
 visible card. It failed preflight before reboot. `2684/22ba` is outside
 the tested profile too. Do not weaken the checks to admit either pair.
+
+The subsequent [rev4m1 profiles](REV4.md#rev4m1-gpu-profiles) cover the
+two additional pairs in a separate build. On 20 December the read-only
+checks matched seven visible cards on each of the two new platforms
+and eight on a 5090 control host. Both closed ports on the older boots
+had only 2 MiB of prefetchable space. Neither hidden endpoint was tested.
 
 ## Check AER before activating DPC
 

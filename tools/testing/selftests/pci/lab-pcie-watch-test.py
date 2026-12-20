@@ -14,6 +14,13 @@ spec.loader.exec_module(w)
 
 
 class JournalTests(unittest.TestCase):
+    def test_reboot_decision_and_rxerr(self):
+        message = 'NVRM: LAB_REBOOT required=1 origin=uvm-channel instance=0x6 cause=0x4f detail=0x1'
+        self.assertTrue(w.FAULT.search(message))
+        self.assertTrue(w.SEVERE.search(message))
+        self.assertFalse(w.SEVERE.search(message.replace('required=1', 'required=0')))
+        self.assertTrue(w.FAULT.search('pcieport 0000:03:01.0: LAB|GPU-REV RxErr admission pause 250ms'))
+
     def test_replay_blocks_without_losing_or_reordering_entries(self):
         journal = w.Journal.__new__(w.Journal)
         journal.queue = queue.Queue(maxsize=2)

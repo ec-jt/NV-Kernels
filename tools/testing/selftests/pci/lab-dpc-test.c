@@ -66,6 +66,9 @@ static bool pci_lab_gpu_reversible(struct pci_dev *dev)
 	return reversible && dev->lab_gpu_isolate;
 }
 
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define hex_to_bin(c) (strchr("0123456789abcdefABCDEF", (c)) ? 0 : -1)
+#define pci_lab_gpu_arm(dev, root) ((void)0)
 /* SELECTOR */
 
 static int select_services(struct pci_dev *dev, int services)
@@ -89,7 +92,10 @@ int main(void)
 {
 	static char * const bad[] = {
 		NULL, "", "0000:c2:00.00", "c2:00.0", "0000:c2:00.x",
-		"0000:c2:01.0", "0000:c2:00.0,0000:c2:01.0"
+		"0000:c2:01.0", "0000:c2:00.0,0000:C2:00.0",
+		"0000:c2:00.0,", "0000:c2:00.0,0000:gg:00.0",
+		"0000:c2:00.0,0000:c2:01.0,0000:42:00.0,0000:42:01.0,"
+		"0000:03:00.0,0000:03:01.0,0000:87:00.0,0000:87:01.0,0000:01:00.0"
 	};
 	unsigned int i;
 
@@ -101,7 +107,7 @@ int main(void)
 	for (i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
 		assert(lab_switchtec_dpc_setup(bad[i]) == 1);
 		assert(select_services(&port, 0) == 0);
-		lab_switchtec_dpc_bdf[0] = 0;
+		lab_switchtec_dpc_count = 0;
 		lab_switchtec_dpc_invalid = false;
 	}
 	lab_switchtec_dpc_setup("0000:C2:00.0");
@@ -143,6 +149,17 @@ int main(void)
 	lab_switchtec_dpc_setup(port.name);
 	assert(select_services(&port, 0) == 0);
 	assert(select_services(&root, 2) == 10);
-	puts("Switchtec DPC single-port selection and native service tests passed");
+	lab_switchtec_dpc_invalid = false;
+	lab_switchtec_dpc_setup("0000:c2:00.0,0000:c2:01.0,0000:42:00.0,0000:42:01.0,"
+				"0000:03:00.0,0000:03:01.0,0000:87:00.0,0000:87:01.0");
+	assert(lab_switchtec_dpc_count == 8);
+	for (i = 0; i < 8; ++i) {
+		port.name = lab_switchtec_dpc_bdf[i];
+		assert(select_services(&port, 0) == 8);
+	}
+	REJECT(port.name, "0000:08:01.0");
+	REJECT(platform, false);
+	REJECT(linkcap, PCI_EXP_LNKCAP_DLLLARC | 8 << 4);
+	puts("PASS single and eight-port Switchtec DPC, malformed selectors and native services");
 	return 0;
 }
