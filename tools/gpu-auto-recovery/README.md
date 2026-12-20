@@ -1,5 +1,8 @@
 # GPU recovery controller
 
+See the [rev4 trial notes](REV4-FIELD-NOTES.md) for the candidate hardware
+checks, BIOS AER readback and gated eight-port test.
+
 This opt-in userspace controller accompanies the isolation-capable lab kernel.
 Installing a kernel alone does not arm recovery. Each authorization covers
 one attempt. By default an operator must authorize the next one. SISC, verified idle
