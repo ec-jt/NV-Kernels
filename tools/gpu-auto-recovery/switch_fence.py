@@ -15,6 +15,7 @@ from executor import BDF, ROOT, STATE, atomic, pci, read
 
 MARKER = STATE / 'switch-fence.json'
 FENCE = 'fenced-none'
+SIZING = 'lab-gpu-sizing'
 PCI_FIELDS = ('path', 'vendor', 'device', 'class')
 DPC = re.compile(r'pcieport (\S+): DPC: containment.*ERR_FATAL received from (\S+)')
 LOCAL_DPC = re.compile(
@@ -408,7 +409,7 @@ def select(e, incident, now):
     return plan
 
 
-def check_tree(e, plan, snapshot):
+def check_tree(e, plan, snapshot, *, sizing=False):
     root = plan['root_port']
     expected = (single_plan(e, plan['quarantine_gpu_uuids'][0], plan['fault'])
                 if plan['action'] == 'recover_gpu' else expected_branch(e, plan))
@@ -421,8 +422,9 @@ def check_tree(e, plan, snapshot):
                     'Changed PCI identity or branch contents: ' + b)
     for b in plan['quarantine_gpu_bdfs']:
         if b in snapshot:
+            allowed = ('', '(null)', SIZING) if sizing else ('', '(null)', FENCE)
             require(snapshot[b]['driver'] in (None, 'nvidia')
-                    and read(ROOT / b / 'driver_override') in ('', '(null)', FENCE),
+                    and read(ROOT / b / 'driver_override') in allowed,
                     'Unexpected target binding: ' + b)
 
 

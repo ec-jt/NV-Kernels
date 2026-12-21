@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Optional companion for rev4. Close admission on the two old GPU objects
- * behind an already reset, non-forwarding Switchtec. Never generate DPC,
- * program a bridge or clear a latch. Only newly enumerated ports can inherit
+ * behind an already reset, non-forwarding Switchtec. Never generate DPC or
+ * write BARs. Only newly enumerated ports can inherit
  * the new epoch. The controller also requires independent loss and zero
  * NVIDIA users before the request and verifies the result before removal.
  */
 #include <linux/bitfield.h>
 #include <linux/capability.h>
 #include <linux/delay.h>
+#include <linux/device/driver.h>
 #include <linux/lab-gpu-guard.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -106,7 +107,7 @@ static bool reset_state(struct pci_dev *root, struct pci_dev *up,
 	       !(buses & 0xffffff);
 }
 
-static int close_branch(struct pci_dev *up)
+static int close_branch(struct pci_dev *up, int *closed_epoch)
 {
 	struct pci_dev *root = pci_upstream_bridge(up), *dev, *mgmt = NULL;
 	int epoch;
@@ -139,10 +140,55 @@ static int close_branch(struct pci_dev *up)
 	/* The rescan lock pins the tree. A real concurrent DPC wins. */
 	if (atomic_cmpxchg(&root->lab_root_epoch, epoch, epoch + 1) != epoch)
 		return -EAGAIN;
+	if (closed_epoch)
+		*closed_epoch = epoch + 1;
 	pci_info(root, "LAB|GPU-REV switch config loss on %s, closed old branch admission\n",
 		 pci_name(up));
 	return 0;
 }
+
+/*
+ * Opt-in interlock for the new controller. During a paired reconstruction
+ * prevent the first GPU from probing before both BAR layouts are known.
+ * Match an exact root object, two switch functions and the original slots.
+ * Never disable bus-wide autoprobe. Keep the old close_branch ABI separate.
+ */
+#define SIZING_DRIVER "lab-gpu-sizing"
+static struct pci_dev *sizing_root;
+static int sizing_epoch;
+static bool acknowledged;
+static DEFINE_MUTEX(sizing_lock);
+
+static int defer_probe(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct device *dev = data;
+	struct pci_dev *gpu, *port, *up;
+
+	if (event != BUS_NOTIFY_ADD_DEVICE || !dev_is_pci(dev))
+		return NOTIFY_DONE;
+	gpu = to_pci_dev(dev);
+	if (gpu->vendor != PCI_VENDOR_ID_NVIDIA || gpu->devfn > 1)
+		return NOTIFY_DONE;
+	port = pci_upstream_bridge(gpu);
+	up = port ? pci_upstream_bridge(port) : NULL;
+	if (!up || !switch_function(up) || !switch_function(port) || up->devfn ||
+	    pci_pcie_type(port) != PCI_EXP_TYPE_DOWNSTREAM ||
+	    pci_pcie_type(up) != PCI_EXP_TYPE_UPSTREAM)
+		return NOTIFY_DONE;
+
+	mutex_lock(&sizing_lock);
+	if (sizing_root && pci_upstream_bridge(up) == sizing_root &&
+	    !gpu->driver_override &&
+	    driver_set_override(dev, &gpu->driver_override,
+				SIZING_DRIVER, strlen(SIZING_DRIVER)))
+		pci_err(gpu, "Failed to defer probe during switch recovery\n");
+	mutex_unlock(&sizing_lock);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block sizing_notifier = {
+	.notifier_call = defer_probe,
+};
 
 static int request_close(const char *value, const struct kernel_param *kp)
 {
@@ -154,7 +200,13 @@ static int request_close(const char *value, const struct kernel_param *kp)
 	pci_lock_rescan_remove();
 	while ((dev = pci_get_device(0x11f8, 0x4052, dev))) {
 		if (sysfs_streq(value, pci_name(dev))) {
-			ret = close_branch(dev);
+			mutex_lock(&sizing_lock);
+			ret = sizing_root ? -EBUSY : close_branch(dev, &sizing_epoch);
+			if (!ret && kp->arg) {
+				sizing_root = pci_dev_get(pci_upstream_bridge(dev));
+				acknowledged = false;
+			}
+			mutex_unlock(&sizing_lock);
 			pci_dev_put(dev);
 			break;
 		}
@@ -166,5 +218,121 @@ static int request_close(const char *value, const struct kernel_param *kp)
 static const struct kernel_param_ops close_ops = { .set = request_close };
 module_param_cb(close_branch, &close_ops, NULL, 0200);
 MODULE_PARM_DESC(close_branch, "Close both old admission guards on a verified reset switch");
+module_param_cb(close_for_resize, &close_ops, &sizing_root, 0200);
+MODULE_PARM_DESC(close_for_resize, "Close guards and defer binding on the returning branch");
+
+/* A port can have an inherited trigger with no pending interrupt before
+ * the DPC service starts. Never acknowledge a fresh interrupt, a closed
+ * port, or a trigger on a populated bus. Recheck under the PCI tree lock.
+ */
+static bool stale_trigger(struct pci_dev *port)
+{
+	struct pci_dev *up = pci_upstream_bridge(port);
+	struct pci_bus *bus = port->subordinate;
+	int cap = port->dpc_cap;
+	u16 ctl, status, source, link, devsta, rootsta;
+	u32 buses;
+
+	return sizing_root && !acknowledged && up && switch_function(up) &&
+	       !up->devfn && pci_upstream_bridge(up) == sizing_root &&
+	       pci_pcie_type(port) == PCI_EXP_TYPE_DOWNSTREAM &&
+	       bus && bus->number && list_empty(&bus->devices) && cap &&
+	       !pci_dev_is_disconnected(port) && link_ready(sizing_root) &&
+	       !pci_read_config_word(sizing_root, sizing_root->dpc_cap +
+				     PCI_EXP_DPC_STATUS, &rootsta) &&
+	       !(rootsta & (PCI_EXP_DPC_STATUS_TRIGGER | PCI_EXP_DPC_STATUS_INTERRUPT |
+			    PCI_EXP_DPC_RP_BUSY)) &&
+	       !pci_read_config_dword(port, PCI_PRIMARY_BUS, &buses) &&
+	       ((buses >> 8) & 0xff) == bus->number &&
+	       ((buses >> 16) & 0xff) == bus->number &&
+	       !pcie_capability_read_word(port, PCI_EXP_LNKSTA, &link) &&
+	       !(link & PCI_EXP_LNKSTA_LT) && (link & PCI_EXP_LNKSTA_DLLLA) &&
+	       (link & PCI_EXP_LNKSTA_CLS) == PCI_EXP_LNKSTA_CLS_16_0GB &&
+	       !pcie_capability_read_word(port, PCI_EXP_DEVSTA, &devsta) &&
+	       !(devsta & PCI_EXP_DEVSTA_TRPND) &&
+	       !pci_read_config_word(port, cap + PCI_EXP_DPC_CTL, &ctl) &&
+	       ctl != 0xffff && (ctl & 0xb) == 9 &&
+	       !pci_read_config_word(port, cap + PCI_EXP_DPC_SOURCE_ID, &source) &&
+	       source == (bus->number << 8) &&
+	       !pci_read_config_word(port, cap + PCI_EXP_DPC_STATUS, &status) &&
+	       status == (PCI_EXP_DPC_STATUS_TRIGGER | PCI_EXP_DPC_STATUS_TRIGGER_RSN_FE) &&
+	       smp_load_acquire(&port->lab_gpu_guard) &&
+	       !atomic_read(&port->lab_dpc_closed) &&
+	       port->lab_parent_epoch == sizing_epoch &&
+	       atomic_read(&sizing_root->lab_root_epoch) == sizing_epoch;
+}
+
+static int ack_empty(const char *value, const struct kernel_param *kp)
+{
+	struct pci_dev *port = NULL;
+	int ret = -ENODEV;
+
+	if (!capable(CAP_SYS_ADMIN) || THIS_MODULE->state != MODULE_STATE_LIVE)
+		return -EPERM;
+	pci_lock_rescan_remove();
+	mutex_lock(&sizing_lock);
+	while ((port = pci_get_device(0x11f8, 0x4052, port))) {
+		if (!sysfs_streq(value, pci_name(port)))
+			continue;
+		ret = -EBUSY;
+		if (stale_trigger(port)) {
+			acknowledged = true;
+			ret = pci_write_config_word(port, port->dpc_cap + PCI_EXP_DPC_STATUS,
+						    PCI_EXP_DPC_STATUS_TRIGGER) ? -EIO : 0;
+		}
+		pci_dev_put(port);
+		break;
+	}
+	mutex_unlock(&sizing_lock);
+	pci_unlock_rescan_remove();
+	return ret;
+}
+
+static const struct kernel_param_ops ack_ops = { .set = ack_empty };
+module_param_cb(ack_empty, &ack_ops, NULL, 0200);
+MODULE_PARM_DESC(ack_empty, "Acknowledge one inherited ERR_FATAL on an empty returning port");
+
+/* Ending the interlock never clears a driver override or binds a device.
+ * The controller explicitly releases only the revalidated PCI functions.
+ */
+static int finish_resize(const char *value, const struct kernel_param *kp)
+{
+	struct pci_dev *root = NULL;
+
+	if (!capable(CAP_SYS_ADMIN) || THIS_MODULE->state != MODULE_STATE_LIVE)
+		return -EPERM;
+	pci_lock_rescan_remove();
+	mutex_lock(&sizing_lock);
+	if (sizing_root && sysfs_streq(value, pci_name(sizing_root)) &&
+	    !pci_dev_is_disconnected(sizing_root) &&
+	    atomic_read(&sizing_root->lab_root_epoch) == sizing_epoch &&
+	    link_ready(sizing_root)) {
+		root = sizing_root;
+		sizing_root = NULL;
+	}
+	mutex_unlock(&sizing_lock);
+	pci_unlock_rescan_remove();
+	if (!root)
+		return -EBUSY;
+	pci_dev_put(root);
+	return 0;
+}
+
+static const struct kernel_param_ops finish_ops = { .set = finish_resize };
+module_param_cb(finish_resize, &finish_ops, NULL, 0200);
+MODULE_PARM_DESC(finish_resize, "End sizing on the same root and epoch without binding devices");
+
+static int __init branch_guard_init(void)
+{
+	return bus_register_notifier(&pci_bus_type, &sizing_notifier);
+}
+
+static void __exit branch_guard_exit(void)
+{
+	bus_unregister_notifier(&pci_bus_type, &sizing_notifier);
+	pci_dev_put(sizing_root);
+}
+module_init(branch_guard_init);
+module_exit(branch_guard_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Guard lost Switchtec GPU branches without a root DPC event");

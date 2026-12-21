@@ -11,7 +11,8 @@ import subprocess
 import tempfile
 
 src=Path(__file__).with_name('lab_branch_guard.c').read_text()
-logic=src[src.index('static bool switch_function'):src.index('static int request_close')]
+logic=src[src.index('static bool switch_function'):src.index('#define SIZING_DRIVER')]
+logic+=src[src.index('static bool stale_trigger'):src.index('static int ack_empty')]
 headers=r"""
 #include <stdint.h>
 #include <stdbool.h>
@@ -44,6 +45,12 @@ typedef uint32_t u32;
 #define PCI_EXP_DPC_STATUS 8
 #define PCI_EXP_DPC_STATUS_TRIGGER 1
 #define PCI_EXP_DPC_RP_BUSY 16
+#define PCI_EXP_DPC_STATUS_TRIGGER_RSN_FE 4
+#define PCI_EXP_DPC_STATUS_INTERRUPT 8
+#define PCI_EXP_DPC_CTL 6
+#define PCI_EXP_DPC_SOURCE_ID 10
+#define list_empty(x) (*(x)==NULL)
+#define smp_load_acquire(x) (*(x))
 #define FIELD_GET(mask,v) (((v)&(mask))>>4)
 #define BIT(n) (1U<<(n))
 #define pci_is_root_bus(bus) (!(bus)->parent)
@@ -58,7 +65,9 @@ typedef uint32_t u32;
 struct pci_bus {struct pci_dev *devices,*parent; int number; struct {int end;} busn_res;};
 struct pci_dev {struct pci_bus *bus,*subordinate; struct pci_dev *next;
  unsigned vendor,device,class,kind,devfn,guard,disconnected,link_active_reporting,dpc_cap;
- int lab_root_epoch; u32 regs[512]; int read_failed;};
+ int lab_root_epoch,lab_parent_epoch,lab_dpc_closed,lab_gpu_guard; u32 regs[512]; int read_failed;};
+static struct pci_dev *sizing_root;
+static int sizing_epoch,acknowledged;
 static struct pci_dev root,up,mgmt,port[2],gpu[2],audio[2],intruder;
 static struct pci_bus top,parent,sub,children[2];
 static int race;
@@ -96,10 +105,38 @@ static void setup(void){
   port[i].regs[0]=gpu[i].regs[0]=audio[i].regs[0]=~0U;
  }
 }
-#define VETO(statement) do {setup();statement;assert(close_branch(&up)<0);assert(root.lab_root_epoch==17);count++;}while(0)
+static void late(void){
+ setup();
+ sizing_root=&root; sizing_epoch=17; acknowledged=0;
+ children[1].number=0x44; children[1].devices=NULL;
+ port[1].dpc_cap=0x100; port[1].lab_gpu_guard=1; port[1].lab_parent_epoch=17;
+ port[1].regs[24]=0x444442; port[1].regs[18]=0x3104;
+ port[1].regs[262]=9; port[1].regs[264]=5; port[1].regs[266]=0x4400;
+}
+#define REFUSE(statement) do {late();statement;assert(!stale_trigger(&port[1]));blocked++;}while(0)
+#define VETO(statement) do {setup();statement;assert(close_branch(&up,NULL)<0);assert(root.lab_root_epoch==17);count++;}while(0)
 int main(void){
+ int blocked=0;
+ late();assert(stale_trigger(&port[1]));
+ REFUSE(acknowledged=1);
+ REFUSE(port[1].lab_dpc_closed=1);
+ REFUSE(sizing_epoch++);
+ REFUSE(root.lab_root_epoch++);
+ REFUSE(root.regs[264]=1);
+ REFUSE(port[1].regs[264]=13);
+ REFUSE(port[1].regs[264]=33);
+ REFUSE(port[1].regs[266]=0x4300);
+ REFUSE(port[1].regs[10]=32);
+ REFUSE(port[1].regs[18]=0x3904);
+ REFUSE(port[1].regs[262]=0);
+ REFUSE(port[1].lab_gpu_guard=0);
+ REFUSE(port[1].read_failed=1);
+ REFUSE(children[1].devices=&gpu[1]);
+ REFUSE(port[1].regs[24]=0x454442);
+ printf("Empty-port fixture passed, 1 positive and %d vetoes\n",blocked);
  int count=0;
- setup();assert(close_branch(&up)==0 && root.lab_root_epoch==18);
+ int closed=0;
+ setup();assert(close_branch(&up,&closed)==0 && closed==18 && root.lab_root_epoch==18);
  VETO(root.dpc_cap=0);
  VETO(root.regs[264]=16);
  VETO(root.regs[264]=1);
@@ -129,7 +166,7 @@ int main(void){
  VETO(up.regs[18]=0x1103);
  VETO(race=2);
  VETO(race=3);
- setup();race=1;assert(close_branch(&up)==-EAGAIN && root.lab_root_epoch==18);
+ setup();race=1;assert(close_branch(&up,NULL)==-EAGAIN && root.lab_root_epoch==18);
  printf("Register fixture passed, 1 positive, %d vetoes, 1 competing epoch\n",count);
 }
 """

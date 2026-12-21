@@ -113,9 +113,12 @@ enrollment with branch reconstruction enabled, the controller can identify
 two simultaneous Xid 79 losses on a switch that lost its bus numbers even
 when no root DPC fired. An idle branch can enter the existing one-reset
 rebuild after the kernel confirms the reset state and both guards close.
-Open NVIDIA references, including handles owned by surviving processes,
-block this operation. A failed or partial return requires review and leaves
-boot policy unchanged.
+Open NVIDIA references block hardware changes. The optional
+[persistence release and late sibling handling](branch-guard/README.md#late-sibling-and-bridge-windows)
+can pause a pinned persistence daemon when it alone owns both failed
+cards, defer probing and let Linux resize the affected switch's memory
+windows once. A failed or incomplete return requires review and leaves
+boot policy unchanged. SISC admission is a separate check.
 
 ## Limits and validation
 

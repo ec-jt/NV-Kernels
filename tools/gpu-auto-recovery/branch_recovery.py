@@ -134,7 +134,7 @@ def reset_snapshot(p):
             require(f.read(32) == b'\xff' * 32, 'Reachability changed: ' + b)
 
 
-def ready_to_close(w):
+def ready_to_close(w, *, allow_persistence=False):
     p = w.plan
     require(p == sf.config_loss_plan(w.e, p['root_port']), 'Unapproved closure')
     reset_snapshot(p)
@@ -145,6 +145,16 @@ def ready_to_close(w):
             all(rows[b][1] == 3 and rows[b][3] == 0 for b in targets),
             'Expected two independent losses with open guards and healthy survivors')
     if any(rows[b][2] for b in targets):
+        if allow_persistence and BRANCH_GUARD.with_name('close_for_resize').is_file():
+            from branch_persistence import PROFILE, owner
+            if PROFILE.is_file():
+                try:
+                    holder = owner(w, rows)
+                    require(w.r.setdefault('persistence_owner', holder) == holder,
+                            'Persistence process changed')
+                    return {b: rows[b] for b in targets}
+                except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                    raise BranchPending('Persistence is not the sole verified holder') from exc
         counts = ', '.join(f'{b}={rows[b][2]}' for b in targets)
         raise BranchPending('NVIDIA users still hold failed GPUs: ' + counts)
     if not BRANCH_GUARD.is_file():
@@ -158,16 +168,22 @@ def close_admission(w, proof, initial):
     live.checked_tree(w)
     sf.confirm(w, p)
     require(ready_to_close(w) == initial, 'Target identities changed')
+    staged = BRANCH_GUARD.with_name('close_for_resize')
+    sizing = staged.is_file()
+    if sizing:
+        require(all(staged.with_name(name).is_file() for name in ('ack_empty', 'finish_resize')),
+                'Incomplete sizing guard')
     w.identity()
     w.run(['python3', '-I', '-c',
            'import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2]+"\\n")',
-           str(BRANCH_GUARD), p['upstream']], 10)
+           str(staged if sizing else BRANCH_GUARD), p['upstream']], 10)
     # Never assume that a successful write is equivalent to verified closure.
     rows = witness()
     lost_pair(rows, p['quarantine_gpu_bdfs'])
     require(all(rows[b][:3] == row[:3] for b, row in initial.items()),
             'Target changed during closure')
     w.r['switch_admission_closed'] = True
+    w.r['sizing_active'] = sizing
     w.save()
 
 
@@ -255,7 +271,7 @@ def prepare(w):
     live.checked_tree(w)
     config_loss = p.get('evidence') == sf.CONFIG_LOSS
     if config_loss:
-        initial = ready_to_close(w)
+        initial = ready_to_close(w, allow_persistence=True)
     else:
         proof.before_remove(w, p['upstream'])
         initial = None
@@ -266,14 +282,33 @@ def recover(w, recheck, consume, enrollment):
     e, p = w.e, w.plan
     proof, initial = prepare(w)
     config_loss = p.get('evidence') == sf.CONFIG_LOSS
+    if config_loss and BRANCH_GUARD.with_name('close_for_resize').is_file():
+        import switch_windows  # Resolve dependencies before spending authorization.
+        require(all(BRANCH_GUARD.with_name(k).is_file() for k in ('ack_empty', 'finish_resize')),
+                'Incomplete sizing guard')
+    if w.r.get('persistence_owner'):
+        require(config_loss and ready_to_close(w, allow_persistence=True) == initial,
+                'Target changed before persistence release')
+        proof.check(w)
     recheck()
     consume(w)
     w.r.update(branch_driver_kept=True, drain_scope=p['quarantine_gpu_uuids'],
                survivor_processes=proof.start[1], driver_witness=proof.start[0])
     w.save()
-    if config_loss:
-        close_admission(w, proof, initial)
-    complete = live.rebuild(w, continuity=proof)
+    try:
+        if w.r.get('persistence_owner'):
+            from branch_persistence import pause
+            pause(w, initial)
+            empty = ready_to_close(w)
+            require(all(empty[b][0] == initial[b][0] for b in initial), 'Target changed during release')
+            initial = empty
+        if config_loss:
+            close_admission(w, proof, initial)
+        complete = live.rebuild(w, continuity=proof)
+    finally:
+        if w.r.get('persistence_stop_requested'):
+            from branch_persistence import resume
+            resume(w)
     proof.check(w)
     require(complete or not config_loss, 'Branch did not return intact. Leave boot policy unchanged for review')
     failed = [] if complete else p['quarantine_gpu_uuids']

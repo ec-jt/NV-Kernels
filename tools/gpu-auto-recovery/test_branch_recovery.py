@@ -230,6 +230,57 @@ class ReconstructionTests(unittest.TestCase):
         self.w.run.assert_called_once()
         self.assertEqual(self.operations, [])
 
+    def persistence_case(self):
+        guard = self.reset_tree()
+        for name in ['close_for_resize', 'finish_resize', 'ack_empty']:
+            guard.with_name(name).touch()
+        for b in self.w.plan['quarantine_gpu_bdfs']:
+            self.rows[b] = (self.rows[b][0], 3, 4, 0)
+        return patch('branch_persistence.PROFILE', guard)
+
+    def test_unrecognized_or_changed_holder_never_stopped(self):
+        with self.persistence_case(), patch('branch_persistence.pause') as pause:
+            for cases in ([ValueError('another owner')], [dict(pid='a'), dict(pid='b')]):
+                self.w.r.pop('persistence_owner', None)
+                with patch('branch_persistence.owner', side_effect=cases), \
+                     self.assertRaises(branch.BranchPending):
+                    branch.recover(self.w, Mock(), self.fail, self.file)
+            pause.assert_not_called()
+        self.assertEqual(self.operations, [])
+
+    def test_persistence_stop_is_never_proof_of_zero_references(self):
+        events = []
+        def pause(w, initial):
+            events.append('pause')
+            w.r['persistence_stop_requested'] = True
+        with self.persistence_case(), patch('branch_persistence.owner', return_value=dict(pid='abc')), \
+             patch('branch_persistence.pause', side_effect=pause), \
+             patch('branch_persistence.resume', side_effect=lambda w: events.append('resume')), \
+             self.assertRaises(branch.BranchPending):
+            branch.recover(self.w, Mock(), lambda w: events.append('consume'), self.file)
+        self.assertEqual(events, ['consume', 'pause', 'resume'])
+        self.assertFalse(self.operations)
+        self.w.unload_driver.assert_not_called()
+
+    def test_sole_persistence_holder_released_before_guard(self):
+        def pause(w, initial):
+            self.operations.append('pause')
+            w.r['persistence_stop_requested'] = True
+            for b in initial:
+                self.rows[b] = (self.rows[b][0], 3, 0, 0)
+        def close(w, proof, initial):
+            self.assertTrue(all(row[2] == 0 for row in initial.values()))
+            self.operations.append('close')
+        with self.persistence_case(), patch('branch_persistence.owner', return_value=dict(pid='abc')), \
+             patch('branch_persistence.pause', side_effect=pause), \
+             patch('branch_persistence.resume', side_effect=lambda w: self.operations.append('resume')), \
+             patch.object(branch, 'close_admission', side_effect=close), \
+             patch.object(live, 'rebuild', side_effect=ValueError('failed scan')), \
+             self.assertRaisesRegex(ValueError, 'failed scan'):
+            branch.recover(self.w, Mock(), lambda w: self.operations.append('consume'), self.file)
+        self.assertEqual(self.operations, ['consume', 'pause', 'close', 'resume'])
+        self.w.unload_driver.assert_not_called()
+
     def test_controller_no_users_required_before_spending(self):
         self.reset_tree()
         initial = dict(armed=True, attempt_used=False, budget_id='same')

@@ -225,7 +225,7 @@ def checked_tree(w, *, unloaded=False):
     root = p['root_port']
     now = pci()
     sf.check_retained(e['switch_fence'], e['gpus'], now)
-    sf.check_tree(e, p, now)
+    sf.check_tree(e, p, now, sizing=w.r.get('sizing_active') is True)
     require(w.config_valid(root) and now[root]['class'] == '0x060400' and
             now[root]['resource'] and now[root]['resource'] == e['pci'][root]['resource'],
             'Invalid root or changed allocation')
@@ -304,6 +304,10 @@ def rebuild(w, *, continuity=None):
         w.write(Path('/sys/class/pci_bus') / p['upstream'][:7] / 'rescan')
     w.run(['udevadm', 'settle', '--timeout=30'], 35)
     present = check()
+    if w.r.get('sizing_active'):
+        from switch_windows import finish
+        finish(w, check)
+        present = check()
     required = [p['upstream']] + p['ports'] + p['quarantine_gpu_bdfs']
     if any(b not in present or sf.unreachable(b) for b in required):
         return False

@@ -34,8 +34,8 @@ with live-first, per-GPU, automatic rearm and branch reconstruction enabled.
   their audio functions. It checks the non-forwarding switch state and
   pending-transaction bits twice across a 250 ms interval. A concurrent
   root containment event invalidates the request.
-* The module advances the existing root admission epoch for the old
-  downstream objects. It makes no PCI configuration writes. This closes
+* Closing the branch advances the existing root admission epoch for the old
+  downstream objects without a PCI configuration write. This closes
   admission in software. It does not generate hardware DPC, power off
   the devices, cancel in-flight DMA or release references. The module
   has no independent view of NVIDIA users. Only the controller may request
@@ -43,12 +43,70 @@ with live-first, per-GPU, automatic rearm and branch reconstruction enabled.
 * Both driver rows must then report state 3, zero users and guard 2. The
   controller checks again before PCI removal, removes only that branch,
   requests one subordinate reset on the empty root, and rescans its bus.
-  It keeps NVIDIA and UVM resident. A partial return or a failed check
-  after consumption requires review. There is no shared unload, persistent
+  It keeps NVIDIA and UVM resident. A partial return after the bounded
+  sizing step or a failed check after consumption requires review. There is no shared unload, persistent
   fence, second reset or reboot fallback on this path.
 * A successful return still needs UUID, CUDA transfer, peer transfer,
   resource, mailbox, DPC and survivor continuity validation. Normal
   stability and rate limits apply before automatic rearm.
+
+## Late sibling and bridge windows
+
+The matched controller uses `close_for_resize` for a verified loss of
+switch configuration. The companion installs a PCI bus notifier which
+only defers new NVIDIA GPU and audio probes below the selected root and
+Switchtec during this operation. The original `close_branch` interface
+remains available to earlier controllers. The new logic does not turn off
+global PCI autoprobe. Use the new companion with the new controller.
+
+1. After the single subordinate reset, verify that both returned endpoint
+   functions on each populated port carry the temporary
+   `lab-gpu-sizing` override. Require the original bus numbers, healthy
+   uplink, unchanged outside devices, no active bus masters, transaction
+   backlog, competing containment or driver binding. A populated link
+   can downshift at idle.
+2. If one empty port has a stable Gen4 link and exactly DPC status
+   `0x0005` with the expected endpoint as source, confirm the same
+   evidence twice. `ack_empty` rechecks the empty bus, root epoch,
+   local guard and absence of an interrupt under the PCI rescan lock.
+   It can write just the trigger bit once. A fresh interrupt, disabled
+   guard or changed source stops the operation. Only rescan the enrolled
+   secondary bus when still empty.
+3. If a required memory BAR is unassigned on either GPU or audio
+   function, remove only the two switch functions and their descendants
+   from Linux after checking both cards are still unbound. Require an
+   empty root secondary bus and rescan that bus once. Linux selects
+   `pci_rescan_bus_bridge_resize()`. No extra reset, global scan, root
+   resource movement, BAR programming by userspace, or ROM/VF growth
+   request is part of this path.
+4. Recheck the resource sizes, both profiles, windows, driver state and
+   device paths. End sizing only on the same root and epoch. Release the
+   temporary overrides and explicitly probe only the two GPU functions.
+   Continue with the controller's CUDA, peer, mailbox and survivor checks.
+   After a failed check, preserve the attempt evidence and review any
+   remaining deferred probes before further maintenance. Never force a
+   driver bind or repeat the reset based on a stale incident.
+
+### Optional persistence release
+
+By default any reference blocks recovery. An installation can supply a
+root-owned `persistence-release.json` alongside `branch_persistence.py`
+with the enrolled `host_uuid`, `config_sha256` and a `files` object
+containing the exact path-to-SHA256 mapping for every entry in `FILES`.
+Review the unit, its startup hooks and dependencies on each host. The
+reviewed setup hook can reapply power limits when persistence restarts.
+Never copy a profile from another host.
+
+The controller checks the service process, start time, cgroup, systemd
+relationships, and exclusive ownership of both target device nodes.
+Only the matching daemon can be paused after consuming authorization.
+Verify zero references in the driver again before closure. Restart the
+same pinned service after the rebuild, including the error path. An
+unknown owner, a running target job or a shared loss remains a veto.
+
+SISC independently replays the boot's kernel log and stores its own
+reboot request. Successful GPU recovery alone cannot clear those SISC
+records. Preserve the incident and check actual SISC admission separately.
 
 ## Build and check
 
@@ -91,3 +149,35 @@ was never loaded. The userspace register fixture checks a successful
 closure, 29 refusals and a competing epoch update. The closure, removal,
 reset and rescan sequence was tested in simulation only. A safe hardware trial still needs zero
 references to both lost GPUs and a fresh, complete incident.
+
+## Recovery follow-up on 2026-12-21 UTC
+
+With all callers drained and the shared driver unloaded, the operator
+recovered both devices on the same boot. A latched event on the empty
+port was acknowledged, and a second enumeration of the empty parent bus
+restored both 32 GiB GPU BARs. This manual sequence motivated the guarded
+implementation. The new automatic sequence with six clients present has
+only been simulated. Do not treat the manual success as a fault-injection
+or workload-continuity test of the module.
+
+SISC still blocked all eight cards on that boot. After installing the
+matching NVIDIA modules and scoped parkd, one normal rev4m1 reboot
+restored eight unblocked SISC cards, eight independent parking daemons,
+both directions of all four peer pairs and automatic boot revalidation.
+
+### Single-host trial
+
+On server 134 the new guard and matched controller were enabled for the
+current rev4m1 boot only at 09:05 UTC. A second build matched after
+excluding debug information and the build ID. The runtime systemd drop-in
+checks the staged hashes before each tick and keeps the registered host
+configuration. The first tick passed under the maintenance lock. The
+eight parking process IDs, recorder, SISC node, persistence service and
+unused recovery budget were unchanged. No fault was injected. No active
+inference work was present. A real failure is still needed to validate
+the automatic reset, window resizing and continuity of the other six.
+
+The next boot reverts to the previously installed controller. The scoped
+NVIDIA modules and parkd remain selected on the registered rev4m1 boot.
+Do not switch controllers in the middle of a rebuild. Review any consumed
+attempt, outstanding driver overrides and admission state before rollback.
