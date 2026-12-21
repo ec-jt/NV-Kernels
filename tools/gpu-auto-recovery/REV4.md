@@ -105,6 +105,18 @@ check does not configure DPC, change the boot inventory or arm recovery.
    configuration, mailbox and GPU records. The transition identifies a
    software decision, not necessarily the electrical cause of a drop.
 
+## Switch configuration loss with the uplink still up
+
+This experimental path requires the separate [branch guard](branch-guard/README.md).
+The rev4m1 deployment bundle predates it. For a fully guarded eight-card
+enrollment with branch reconstruction enabled, the controller can identify
+two simultaneous Xid 79 losses on a switch that lost its bus numbers even
+when no root DPC fired. An idle branch can enter the existing one-reset
+rebuild after the kernel confirms the reset state and both guards close.
+Open NVIDIA references, including handles owned by surviving processes,
+block this operation. A failed or partial return requires review and leaves
+boot policy unchanged.
+
 ## Limits and validation
 
 DPC can interrupt a marginal link. The pause cannot cancel in-flight DMA,

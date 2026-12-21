@@ -160,6 +160,7 @@ def perform(e,plan,canary=False):
 
 def perform_switch(e,plan,incident):
  import switch_fence as sf
+ from branch_recovery import BranchPending
  with open('/run/lock/danucore-gpu-maintenance.lock','a+') as lock:
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:return
@@ -197,6 +198,11 @@ def perform_switch(e,plan,incident):
     schedule(current,e,STATE/'enrollment.json',worker.r)
   except Exception as exc:
    worker.r['error']=str(exc)[:500]
+   if isinstance(exc,BranchPending) and not current['attempt_used']:
+    worker.phase('branch_recovery_pending')
+    atomic(STATE/'latest-plan.json',dict(plan,blocked=worker.r['error']))
+    print(worker.r['error'],flush=True)
+    return
    if worker.r.get('drain_started'):
     state='switch_restore_review_required' if worker.r.get('survivor_admission_opened') else 'switch_recovery_held'
    else:state='switch_fenced_review_required' if worker.r.get('fenced') else 'switch_fence_refused'

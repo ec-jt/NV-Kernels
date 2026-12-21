@@ -21,6 +21,7 @@ LOCAL_DPC = re.compile(
     r'pcieport (\S+): DPC: containment event, status:0x[0-9a-fA-F]{4}: '
     r'(?:unmasked uncorrectable error|software trigger) detected$')
 XID = re.compile(r'Xid \(PCI:([0-9a-fA-F:]+)\):\s*79\b')
+CONFIG_LOSS = 'switch_config_lost'
 
 
 def require(ok, message):
@@ -175,6 +176,64 @@ def single_plan(e, uuid, fault):
                 attempt_limit=1, allow_automatic_reboot=False)
 
 
+def config_loss_plan(e, root):
+    p = branch(e, root)
+    require(per_gpu(e) and e['switch_fence'].get('branch_rebuild') is True
+            and e['switch_fence'].get('auto_rearm') is True
+            and len(e['gpus']) == 8 and not e.get('offline')
+            and e['switch_fence'].get('guarded_ports') == sorted(e['ports']),
+            'Switch configuration loss requires a fully guarded enrollment')
+    return dict(p, evidence=CONFIG_LOSS)
+
+
+def expected_branch(e, plan):
+    if plan.get('evidence') == CONFIG_LOSS:
+        return config_loss_plan(e, plan['root_port'])
+    return branch(e, plan['root_port'])
+
+
+def config_loss_capture(e, p, incident, xid_events):
+    """An intact uplink can hide a switch reset. Never infer one from Xids alone."""
+    if len(xid_events) != 2:
+        return False
+    first, last = sorted(t for _, t in xid_events)
+    stamp = incident['captured_at']
+    if last - first > .5 or not stamp - 15 <= first <= last <= stamp:
+        return False
+    # Require both losses in this trigger. Context from the event ring alone
+    # must never promote a later unrelated incident to a branch operation.
+    trigger_ids = {(b.lower() + '.0', int(v['realtime_us']) / 1e6)
+                   for v in incident.get('trigger', [])
+                   if v.get('kind') == 'kernel' and v.get('realtime_us')
+                   and str(v.get('boot', '')).replace('-', '') == e['boot'].replace('-', '')
+                   for b in XID.findall(v.get('message', ''))}
+    if trigger_ids != xid_events:
+        return False
+    switches = incident.get('switch_status_after', {})
+    for b in {port['management'] for port in e['ports'].values()}:
+        status = switches.get(b, {}).get('status', {})
+        if status.get('truncated') is not False or status.get('rc') != int(b == p['management']):
+            return False
+
+    def details(b):
+        row = incident.get('pci_details_after', {}).get(b, {})
+        out = row.get('out', '')
+        if (row.get('rc') == 0 and row.get('truncated') is False
+                and isinstance(out, str) and out.startswith(b + ' ')):
+            return out
+        return ''
+
+    root, up = details(p['root_port']), details(p['upstream'])
+    link = r'LnkSta:\s+Speed 16GT/s \(ok\), Width x16 \(ok\)'
+    return bool(re.search(link, root) and re.search(link, up)
+                and re.search(r'DpcSta:\s+Trigger- .*RPBusy-', root)
+                and re.search(r'UESta:.*\bSDES-', root)
+                and 'Bus: primary=00, secondary=00, subordinate=00,' in up
+                and 'Control: I/O- Mem- BusMaster-' in up
+                and all('!!! Unknown header type 7f' in details(b)
+                        for b in p['ports'] + p['quarantine_gpu_bdfs']))
+
+
 def select(e, incident, now):
     """Called after policy's host, boot, heartbeat, budget and age checks."""
     def skip(reason):
@@ -219,6 +278,7 @@ def select(e, incident, now):
     local_events, root_events, xid_events = set(), set(), set()
     xids = set()
     reports = set()
+    other_fault = False
     for v in incident.get('trigger', []) + incident.get('recent_events', []):
         if str(v.get('boot', '')).replace('-', '') != e['boot'].replace('-', ''):
             continue
@@ -228,6 +288,12 @@ def select(e, incident, now):
             continue
         if v.get('kind') == 'kernel':
             msg = v.get('message', '')
+            if re.search(r'ERR_FATAL|Surprise[ _]?Down|Uncorrected|UVM.*fatal|OS Reboot|'
+                         r'device recovery failed|GPU reset required', msg, re.I) or (
+                    'NVRM: Xid' in msg and not XID.search(msg) and
+                    not any(f'Xid (PCI:{b[:-2]}): 154,' in msg and msg.endswith('(PF FLR)')
+                            for b in targets)):
+                other_fault = True
             if e['switch_fence'].get('branch_rebuild') and 'LAB_REBOOT required=1' in msg:
                 return dict(action='hold', reason='NVIDIA requested OS reboot')
             if 'DPC: containment' in msg:
@@ -253,6 +319,8 @@ def select(e, incident, now):
             for b in XID.findall(msg):
                 xids.add(b.lower() + '.0')
                 xid_events.add((b.lower() + '.0', ts))
+        elif v.get('kind') == 'aer_increase' and v.get('severe'):
+            other_fault = True
         elif v.get('kind') in ('gpu_missing_from_nvml', 'gpu_recovery_requested'):
             u = v.get('uuid')
             if (v['kind'] == 'gpu_missing_from_nvml' and u in e.get('offline', {})
@@ -293,11 +361,21 @@ def select(e, incident, now):
     if e['switch_fence'].get('branch_rebuild') is True:
         if (xids != targets or not mailbox_lost or status.get('truncated')
                 or len(contained) > 1 or (sources and contained and sources != contained)
-                or not (root_events or len(sources) == 1 and sources <= set(plan['ports']))
                 or any(g.get('recovery_action') != 'None' for g in visible.values())
                 or any(a not in ('missing', 'None') for _, a in reports)):
             return dict(action='hold', reason='Branch reconstruction requires two Xid 79 losses, '
-                        'a root event, failed mailbox and healthy survivors')
+                        'failed mailbox and healthy survivors')
+        if not root_events and not sources and not contained:
+            if (not other_fault and not vanished and not (lost_paths - {up, *plan['ports']})
+                    and all(u in lost and a == 'missing' for u, a in reports)
+                    and config_loss_capture(e, plan, incident, xid_events)):
+                try:
+                    return config_loss_plan(e, root)
+                except ValueError as exc:
+                    return dict(action='hold', reason=str(exc))
+            return dict(action='hold', reason='No corroborated root event or switch configuration loss')
+        if not (root_events or len(sources) == 1 and sources <= set(plan['ports'])):
+            return dict(action='hold', reason='Unverified branch containment source')
     if root_events:
         # Deduplicate overlap between trigger and recent_events. Match the
         # observed local hardware DPC followed by a second root DPC, without
@@ -333,7 +411,7 @@ def select(e, incident, now):
 def check_tree(e, plan, snapshot):
     root = plan['root_port']
     expected = (single_plan(e, plan['quarantine_gpu_uuids'][0], plan['fault'])
-                if plan['action'] == 'recover_gpu' else branch(e, root))
+                if plan['action'] == 'recover_gpu' else expected_branch(e, plan))
     require(expected == plan, 'Plan differs from verified enrollment')
     require(root in snapshot, 'Root port missing')
     for b, row in snapshot.items():

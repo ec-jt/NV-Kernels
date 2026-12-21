@@ -8,6 +8,7 @@ from executor import BDF, ROOT, pci, read
 from switch_fence import require
 
 MODULE = Path('/sys/module')
+BRANCH_GUARD = MODULE / 'lab_branch_guard/parameters/close_branch'
 UUID = re.compile('GPU-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 
 
@@ -114,6 +115,62 @@ def check_bus(p):
             and config[26] >= config[25] > 0, 'Parent bus changed')
 
 
+class BranchPending(ValueError):
+    """No hardware operation attempted. Never consume or renew authorization."""
+
+
+def reset_snapshot(p):
+    check_bus(p)
+    for b in (p['root_port'], p['upstream']):
+        require(read(ROOT / b / 'current_link_width') == '16' and
+                read(ROOT / b / 'current_link_speed') == '16.0 GT/s PCIe',
+                'Switch uplink changed: ' + b)
+    with (ROOT / p['management'] / 'config').open('rb', buffering=0) as f:
+        cfg = f.read(64)
+    require(len(cfg) == 64 and cfg[:4] == bytes.fromhex('f8115240') and
+            not cfg[4] & 7 and cfg[14] & 0x7f == 0, 'Management function still active')
+    for b in p['ports'] + p['quarantine_gpu_bdfs']:
+        with (ROOT / b / 'config').open('rb', buffering=0) as f:
+            require(f.read(32) == b'\xff' * 32, 'Reachability changed: ' + b)
+
+
+def ready_to_close(w):
+    p = w.plan
+    require(p == sf.config_loss_plan(w.e, p['root_port']), 'Unapproved closure')
+    reset_snapshot(p)
+    rows = witness()
+    targets = p['quarantine_gpu_bdfs']
+    require(set(rows) == {g['bdf'] for g in w.e['gpus'].values()} and
+            all(healthy(r) for b, r in rows.items() if b not in targets) and
+            all(rows[b][1] == 3 and rows[b][3] == 0 for b in targets),
+            'Expected two independent losses with open guards and healthy survivors')
+    if any(rows[b][2] for b in targets):
+        counts = ', '.join(f'{b}={rows[b][2]}' for b in targets)
+        raise BranchPending('NVIDIA users still hold failed GPUs: ' + counts)
+    if not BRANCH_GUARD.is_file():
+        raise BranchPending('Branch guard module not loaded')
+    return {b: rows[b] for b in targets}
+
+
+def close_admission(w, proof, initial):
+    p = w.plan
+    proof.check(w)
+    live.checked_tree(w)
+    sf.confirm(w, p)
+    require(ready_to_close(w) == initial, 'Target identities changed')
+    w.identity()
+    w.run(['python3', '-I', '-c',
+           'import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2]+"\\n")',
+           str(BRANCH_GUARD), p['upstream']], 10)
+    # Never assume that a successful write is equivalent to verified closure.
+    rows = witness()
+    lost_pair(rows, p['quarantine_gpu_bdfs'])
+    require(all(rows[b][:3] == row[:3] for b, row in initial.items()),
+            'Target changed during closure')
+    w.r['switch_admission_closed'] = True
+    w.save()
+
+
 def clients(w):
     rows = w.run(['nvidia-smi', '--query-compute-apps=pid,gpu_uuid', '--format=csv,noheader'], 30)
     apps = []
@@ -167,7 +224,11 @@ class Continuity:
         self.check(w)
         sf.confirm_pair(w, p)
         if b == p['upstream']:
-            check_bus(p)
+            if p.get('evidence') == sf.CONFIG_LOSS:
+                require(w.r.get('switch_admission_closed') is True, 'Missing branch closure')
+                reset_snapshot(p)
+            else:
+                check_bus(p)
             lost_pair(witness(), p['quarantine_gpu_bdfs'])
         else:
             require(b == p['management'] and not (ROOT / p['upstream']).exists()
@@ -175,11 +236,12 @@ class Continuity:
                     'Target driver did not detach')
 
 
-def recover(w, recheck, consume, enrollment):
+def prepare(w):
+    """Read-only hardware preflight shared with incident diagnostics."""
     e, p = w.e, w.plan
     require(e['switch_fence'].get('branch_rebuild') is True and sf.per_gpu(e)
             and not live.native(e) and not e.get('native_job_adapters')
-            and p == sf.branch(e, p['root_port']) and p['action'] == 'recover_switch',
+            and p == sf.expected_branch(e, p) and p['action'] == 'recover_switch',
             'Unapproved branch')
     w.start_kernel_log_window()
     w.validate_isolations()
@@ -191,14 +253,29 @@ def recover(w, recheck, consume, enrollment):
     sf.confirm(w, p)
     proof = Continuity(w)
     live.checked_tree(w)
-    proof.before_remove(w, p['upstream'])
+    config_loss = p.get('evidence') == sf.CONFIG_LOSS
+    if config_loss:
+        initial = ready_to_close(w)
+    else:
+        proof.before_remove(w, p['upstream'])
+        initial = None
+    return proof, initial
+
+
+def recover(w, recheck, consume, enrollment):
+    e, p = w.e, w.plan
+    proof, initial = prepare(w)
+    config_loss = p.get('evidence') == sf.CONFIG_LOSS
     recheck()
     consume(w)
     w.r.update(branch_driver_kept=True, drain_scope=p['quarantine_gpu_uuids'],
                survivor_processes=proof.start[1], driver_witness=proof.start[0])
     w.save()
+    if config_loss:
+        close_admission(w, proof, initial)
     complete = live.rebuild(w, continuity=proof)
     proof.check(w)
+    require(complete or not config_loss, 'Branch did not return intact. Leave boot policy unchanged for review')
     failed = [] if complete else p['quarantine_gpu_uuids']
     expected = sorted(set(e['gpus']) - set(failed))
     rows = witness()

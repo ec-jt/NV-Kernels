@@ -1,9 +1,12 @@
 """Offline simulations only. Use the existing temporary PCI and sysfs fixtures."""
 import io
 import unittest
+from contextlib import ExitStack
+from copy import deepcopy
 from unittest.mock import Mock, patch
 
 import branch_recovery as branch
+import controller
 import executor
 import live_switch as live
 import switch_fence as sf
@@ -106,6 +109,207 @@ class ReconstructionTests(unittest.TestCase):
         (live.MODULE / 'nvidia').mkdir(parents=True)
         self.w.r.update(managed_before=[], vllm_before=[])
         executor.atomic(self.file, self.e)
+
+    def config_loss(self):
+        self.i['trigger'].pop(0)
+        for item, us in zip(self.i['trigger'], (198039690, 198041834)):
+            item['realtime_us'] = str(us)
+        self.i['recent_events'] = deepcopy(self.i['trigger'])
+        p = self.p
+        link = '\nLnkSta:\tSpeed 16GT/s (ok), Width x16 (ok)\n'
+        details = {p['upstream']: link + 'Control: I/O- Mem- BusMaster-\n'
+                   'Bus: primary=00, secondary=00, subordinate=00, sec-latency=0',
+                   p['root_port']: link + 'UESta: DLP- SDES-\nDpcSta: Trigger- Reason:00 RPBusy-'}
+        for b in p['ports'] + p['quarantine_gpu_bdfs']:
+            details[b] = '\n!!! Unknown header type 7f'
+        self.i['pci_details_after'] = {b: dict(rc=0, truncated=False, out=b+' desc'+v)
+                                       for b, v in details.items()}
+        for port in self.e['ports'].values():
+            b = port['management']
+            self.i['switch_status_after'][b] = dict(status=dict(
+                rc=int(b == p['management']), truncated=False,
+                err='Input/output error' if b == p['management'] else ''))
+        self.w.plan = dict(p, evidence=sf.CONFIG_LOSS)
+        self.assertEqual(self.plan(), self.w.plan)
+
+    def test_no_dpc_requires_exact_corroboration(self):
+        self.config_loss()
+        self.assertEqual(self.plan(attempt_used=True)['action'], 'wait')
+        good = deepcopy(self.i)
+        for b, row in good['pci_details_after'].items():
+            for fault in (dict(truncated=True), dict(rc=1), dict(out=''), dict(out='unknown '+row['out'])):
+                with patch.dict(self.i['pci_details_after'][b], fault):
+                    self.assertEqual(self.plan()['action'], 'hold')
+        for name, word in [('upstream', 'secondary=00'), ('upstream', 'BusMaster-'),
+                           ('root_port', 'SDES-'), ('root_port', 'Trigger-'), ('root_port', 'x16')]:
+            detail = self.i['pci_details_after'][self.p[name]]
+            with patch.dict(detail, out=detail['out'].replace(word, 'other')):
+                self.assertEqual(self.plan()['action'], 'hold')
+        for item in good['switch_status_after']:
+            with patch.dict(self.i['switch_status_after'][item]['status'], truncated=True):
+                self.assertEqual(self.plan()['action'], 'hold')
+        with patch.dict(self.e['switch_fence'], guarded_ports=[]):
+            self.assertEqual(self.plan()['action'], 'hold')
+        with patch.dict(self.i, captured_at=10):
+            self.assertEqual(self.plan()['action'], 'ignore')
+        with patch.dict(self.i, trigger=[]):
+            self.assertEqual(self.plan()['action'], 'hold')
+        with patch.dict(self.i, recent_events=[]):
+            for changes in [dict(realtime_us='197041833'), dict(boot='wrong')]:
+                with patch.dict(self.i['trigger'][0], changes):
+                    self.assertEqual(self.plan()['action'], 'hold')
+        for event in (dict(message='NVRM: LAB_REBOOT required=1'),
+                      dict(message='NVRM: Xid (PCI:0000:13:00): 154, GPU reset (PF FLR)'),
+                      dict(message='pcieport 0000:02:00.0: DPC: containment event, status:0x0021: '
+                                   'unmasked uncorrectable error detected'),
+                      dict(message='pcieport 0000:10:03.1: AER: Uncorrected'),
+                      dict(kind='aer_increase', severe=True),
+                      dict(message='NVRM: Xid (PCI:0000:03:00): 79', realtime_us='198045000')):
+            self.i['trigger'].append(dict(self.i['trigger'][0], **event))
+            self.assertEqual(self.plan()['action'], 'hold')
+            self.i['trigger'].pop()
+        self.assertEqual(self.i, good)
+        with self.assertRaisesRegex(ValueError, 'Plan differs'):
+            sf.check_tree(self.e, dict(self.w.plan, upstream='0000:11:00.0'), self.e['pci'])
+
+    def reset_tree(self):
+        self.config_loss()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(branch, 'ROOT', self.root))
+        guard = self.tmp / 'close_branch'
+        guard.touch()
+        stack.enter_context(patch.object(branch, 'BRANCH_GUARD', guard))
+        p = self.w.plan
+        for b in (p['root_port'], p['upstream']):
+            (self.root / b / 'current_link_width').write_text('16')
+            (self.root / b / 'current_link_speed').write_text('16.0 GT/s PCIe')
+        (self.root_port / 'config').write_bytes(bytes(25) + b'\x01\x04' + bytes(37))
+        for b in (p['upstream'], p['management']):
+            cfg = bytearray(64)
+            cfg[:4] = bytes.fromhex('f8115240')
+            cfg[14] = int(b == p['upstream'])
+            (self.root / b / 'config').write_bytes(cfg)
+        self.rows = {g['bdf']: (j, 1 if u in self.survivors else 3, 0, 0)
+                     for j, (u, g) in enumerate(self.full.items())}
+        stack.enter_context(patch.object(branch, 'witness', side_effect=lambda: dict(self.rows)))
+        stack.enter_context(patch.object(live, 'preflight'))
+        stack.enter_context(patch.object(branch, 'verify_enrollment'))
+        stack.enter_context(patch.object(branch, 'selectors'))
+        stack.enter_context(patch.object(branch, 'signature', return_value=({}, [])))
+        stack.enter_context(patch.object(branch.Continuity, 'sample', return_value={}))
+        return guard
+
+    def test_failed_switch_no_dpc_busy_or_unguarded(self):
+        guard = self.reset_tree()
+        b, other = self.p['quarantine_gpu_bdfs']
+        self.rows[other] = (1, 3, 37, 0)
+        self.rows[b] = (2, 3, 39, 0)
+        spend = Mock()
+        with self.assertRaisesRegex(branch.BranchPending, '39.*37'):
+            branch.recover(self.w, Mock(), spend, self.file)
+        self.rows[other] = (1, 3, 0, 0)
+        for state in [(2, 4, 0, 0), (2, 3, 1, 0), (2, 3, 0, 1), (2, 3, 0, 2)]:
+            self.rows[b] = state
+            with self.assertRaises(ValueError):
+                branch.recover(self.w, Mock(), spend, self.file)
+        self.rows[b] = (2, 3, 0, 0)
+        guard.unlink()
+        with self.assertRaisesRegex(branch.BranchPending, 'not loaded'):
+            branch.recover(self.w, Mock(), spend, self.file)
+        self.assertEqual(self.operations, [])
+        spend.assert_not_called()
+        self.w.run.assert_not_called()
+
+    def test_config_loss_no_closure_no_removal(self):
+        self.reset_tree()
+        spend = Mock()
+        with self.assertRaisesRegex(ValueError, 'closed and unused'):
+            branch.recover(self.w, Mock(), spend, self.file)
+        spend.assert_called_once()
+        self.w.run.assert_called_once()
+        self.assertEqual(self.operations, [])
+
+    def test_controller_no_users_required_before_spending(self):
+        self.reset_tree()
+        initial = dict(armed=True, attempt_used=False, budget_id='same')
+        executor.atomic(self.state / 'control.json', initial)
+        executor.atomic(self.state / 'status.json', self.h)
+        executor.atomic(self.state / 'latest-incident.json', dict(captured_at=200))
+        with patch('controller.WATCH', self.state), patch('controller.Executor', return_value=self.w), \
+             patch('controller.open', side_effect=lambda *a: (self.tmp / 'lock').open('a+')), \
+             patch('switch_fence.check_registration'), patch('controller.print'), \
+             patch('controller.time.time', return_value=205), patch('switch_fence.check_prior'):
+            b = self.p['quarantine_gpu_bdfs'][0]
+            self.rows[b] = (0, 3, 1, 0)
+            controller.perform_switch(self.e, self.w.plan, self.i)
+            self.assertEqual(initial, controller.load(self.state / 'control.json'))
+            self.assertIn('users', controller.load(self.state / 'latest-plan.json')['blocked'])
+            self.w.run.assert_not_called()
+            self.rows[b] = (0, 3, 0, 0)
+            self.w.run.side_effect = branch.BranchPending('guard changed after consumption')
+            controller.perform_switch(self.e, self.w.plan, self.i)
+            current = controller.load(self.state / 'control.json')
+            self.assertFalse(current['armed'])
+            self.assertTrue(current['attempt_used'])
+            self.assertEqual(current['budget_id'], 'same')
+            controller.perform_switch(self.e, self.w.plan, self.i)
+            self.w.run.assert_called_once()
+            self.assertEqual(self.operations, [])
+
+    def test_config_loss_race_after_consumption(self):
+        self.reset_tree()
+        for b in [self.p['management'], *self.p['ports'], self.p['upstream']]:
+            cfg = self.root / b / 'config'
+            orig = cfg.read_bytes()
+            with self.assertRaises(ValueError):
+                branch.recover(self.w, Mock(), lambda w: cfg.write_bytes(bytes(64)), self.file)
+            cfg.write_bytes(orig)
+        self.w.run.assert_not_called()
+        self.assertEqual(self.operations, [])
+
+    def test_closed_branch_reconstruction(self):
+        self.run_closed_branch('both')
+
+    def test_partial_config_loss_never_retries_or_persists(self):
+        self.run_closed_branch('partial')
+
+    def run_closed_branch(self, returning):
+        self.returning = returning
+        guard = self.reset_tree()
+        p = self.w.plan
+        self.w.r['survivors'] = self.full
+        def close(args, timeout):
+            if args == ['udevadm', 'settle', '--timeout=30']:
+                return
+            self.assertEqual(args[-2:], [str(guard), p['upstream']])
+            self.operations.append('close')
+            for b in p['quarantine_gpu_bdfs']:
+                self.rows[b] = (*self.rows[b][:3], 2)
+        def hardware(path):
+            self.write(path)
+            if path.name == 'remove' and path.parent.name == p['upstream']:
+                for b in p['quarantine_gpu_bdfs']:
+                    del self.rows[b]
+            if path.name == 'rescan':
+                for j, b in enumerate(p['quarantine_gpu_bdfs']):
+                    if (self.root / b).exists():
+                        self.rows[b] = (j, 1, 0, 0)
+        self.w.run.side_effect = close
+        self.w.write.side_effect = hardware
+        spend = Mock()
+        with patch.object(sf, 'check_prior'), patch.object(sf, 'persist_pair') as persist:
+            if returning == 'both':
+                sf.execute(self.w, Mock(), spend, self.file)
+            else:
+                with self.assertRaisesRegex(ValueError, 'did not return'):
+                    sf.execute(self.w, Mock(), spend, self.file)
+            persist.assert_not_called()
+        self.assertEqual(self.operations, ['close', 'remove', 'remove', 'reset_subordinate', 'rescan'])
+        spend.assert_called_once()
+        self.w.capture_and_drain.assert_not_called()
+        self.w.unload_driver.assert_not_called()
+        self.assertEqual(self.w.r['passed'], returning == 'both')
 
     def test_hold_on_reboot(self):
         self.assertEqual(self.plan(), self.p)
