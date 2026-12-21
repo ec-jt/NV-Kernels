@@ -181,3 +181,60 @@ The next boot reverts to the previously installed controller. The scoped
 NVIDIA modules and parkd remain selected on the registered rev4m1 boot.
 Do not switch controllers in the middle of a rebuild. Review any consumed
 attempt, outstanding driver overrides and admission state before rollback.
+
+## Retaining a validated trial across boots
+
+`boot_guard.py` is an optional systemd generator template. The copy in
+the repository is inert. Use a separate root-owned copy on the host
+after the matched controller and guard have passed a live preflight.
+The existing boot gate, registration mount, recorder and automatic
+boot revalidation remain in place. Only the recovery timer's service
+gets a new start command. The generator never loads a driver during
+early boot.
+
+1. Verify the running kernel image, the exact module and its loaded
+   build ID, registration, controller, current health and unused
+   recovery budget. Preserve the previous generator and runtime
+   drop-ins. Keep the bundle in its own root-owned directory with
+   no writable ancestors, symlinks, caches or extra files.
+2. Supply `render(profile, source)` with the reviewed template and
+   the values below. Save the result in a temporary location as
+   root with mode 0755. These values are specific to one validated
+   machine and one kernel build.
+
+   | Key | Source |
+   | --- | --- |
+   | `host_uuid`, `release`, `marker` | DMI product UUID, running kernel release, exact normal-boot command line token |
+   | `package`, `deployment` | Absolute controller directory and existing host registration file beside it |
+   | `generator` | Absolute installation path under `/etc/systemd/system-generators` |
+   | `manifest` | Independently verified SHA-256 of the package's `manifest.json` |
+   | `build_id`, `kernel_notes` | Loaded guard's GNU build ID and SHA-256 of `/sys/kernel/notes` |
+
+   The manifest contains `host_uuid`, `release`, `kernel_sha` for the
+   kernel image, `config` for the registered host file and `files`
+   mapping each packaged filename to its SHA-256. The manifest itself
+   is pinned separately. Historical build timestamps and boot IDs
+   never authorize recovery on a new boot.
+3. Test generation with separate normal, early and late directories
+   and verify the merged unit. Under the maintenance lock, pause the
+   recovery timer, wait for its service to finish, publish the
+   generator and retire only the trial override. Reload systemd and
+   verify the effective service command, registration binding and
+   pre-start checks. Test one tick under the lock, restore the timer,
+   then verify a scheduled tick and unchanged client identities.
+   On failure restore the original trial files and timer.
+4. On each matching boot, the first recovery tick verifies the kernel
+   and loads the pinned guard if absent. Subsequent ticks check the
+   controller files, registration, guard build and interface. A mismatch
+   stops that invocation. Inspect the service journal before intervening.
+   A rescue boot without the selected marker gets no override.
+5. Verify the first real boot separately. Check the generated unit,
+   loaded module, enrollment boot ID, recovery status, journal, all
+   expected GPUs and SISC admission. No reboot or fault is triggered
+   by the installer. To withdraw the override, pause the timer under
+   the maintenance lock while idle, remove only this generator, reload
+   systemd, verify the previous controller and restore the timer. Leave
+   any loaded guard in place until its state has been reviewed.
+
+Run `python3 -B test_boot_guard.py` for the offline load and refusal
+tests. These tests use simulated files and never call insmod.
