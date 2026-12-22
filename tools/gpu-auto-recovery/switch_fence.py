@@ -23,6 +23,8 @@ LOCAL_DPC = re.compile(
     r'(?:unmasked uncorrectable error|software trigger) detected$')
 XID = re.compile(r'Xid \(PCI:([0-9a-fA-F:]+)\):\s*79\b')
 CONFIG_LOSS = 'switch_config_lost'
+ROOT_CONFIG_LOSS = 'root_dpc_switch_config_lost'
+ROOT_DPC = 'pcieport {}: DPC: containment event, status:0x1f01: unmasked uncorrectable error detected'
 
 
 def require(ok, message):
@@ -188,9 +190,110 @@ def config_loss_plan(e, root):
 
 
 def expected_branch(e, plan):
-    if plan.get('evidence') == CONFIG_LOSS:
-        return config_loss_plan(e, plan['root_port'])
+    if plan.get('evidence') in (CONFIG_LOSS, ROOT_CONFIG_LOSS):
+        return dict(config_loss_plan(e, plan['root_port']), evidence=plan['evidence'])
     return branch(e, plan['root_port'])
+
+
+def root_loss_capture(e, p, incident, now):
+    """Correlate a fresh NVML pair with one root DPC after both Xids.
+
+    Only this evidence path can look back through a full 60 s NVML period
+    plus sampling delay. Never extend the authorization or other plans.
+    None delegates to the existing downstream and no-DPC classifiers.
+    """
+    stamp, root = incident['captured_at'], p['root_port']
+    start = max(e['armed_at'], stamp - 90, now - 180)
+    boot = e['boot'].replace('-', '')
+    targets = {u: e['gpus'][u]['bdf'] for u in p['quarantine_gpu_uuids']}
+    trigger = incident.get('trigger', [])
+    missing = [v for v in trigger if v.get('kind') == 'gpu_missing_from_nvml']
+    if len(missing) != 2:
+        return None
+
+    def current(v):
+        return str(v.get('boot', '')).replace('-', '') == boot
+
+    events = []
+    for v in trigger + incident.get('recent_events', []):
+        if not current(v):
+            continue
+        ts = int(v['realtime_us']) / 1e6 if v.get('realtime_us') else v.get('time', 0)
+        if start <= ts <= stamp:
+            events.append((ts, v))
+    dpc = ROOT_DPC.format(root)
+    times = {t for t, v in events if v.get('kind') == 'kernel' and v.get('message') == dpc}
+    if not times or any(v.get('kind') == 'kernel' and 'DPC: containment' in v.get('message', '')
+                        and v['message'] != dpc for _, v in events):
+        return None
+    require(len(times) == 1 and all(current(v) and stamp - 5 <= v.get('time', 0) <= stamp
+                                   for v in missing) and
+            {v.get('uuid'): v.get('bdf') for v in missing} == targets,
+            'Ambiguous root DPC or missing pair trigger')
+    parent, = times
+    require(incident['gpu_after'].get('truncated') is False and
+            all(g.get('recovery_action') == 'None' for g in incident['gpu_after']['gpus'].values()),
+            'Incomplete or unhealthy survivor snapshot')
+    for b in {port['management'] for port in e['ports'].values()}:
+        status = incident.get('switch_status_after', {}).get(b, {}).get('status', {})
+        failed = b == p['management']
+        require(status.get('truncated') is False and status.get('rc') == int(failed) and
+                (not failed or 'Input/output error' in status.get('err', '')),
+                'Expected one failed Switchtec mailbox')
+
+    xids, bridges, timeouts = set(), set(), set()
+    tree = {p['upstream'], *p['ports']}
+    children = {e['gpus'][u]['port']: b for u, b in targets.items()}
+    children[p['upstream']] = p['ports'][0]
+    allowed = tree | set(targets.values()) | {root, p['management']}
+    allowed.update(b[:-1] + '1' for b in targets.values())
+    for t, v in events:
+        kind, b = v.get('kind'), v.get('bdf')
+        if kind == 'kernel':
+            msg = v.get('message', '')
+            if msg == dpc or msg == f'pcieport {root}: AER: device recovery failed':
+                continue
+            if 'AER:' in msg or 'GPU has fallen off the bus' in msg:
+                addresses = re.findall(r'\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]\b', msg.lower())
+                require(set(addresses) <= allowed, 'Unrelated PCI error or lost GPU')
+            if 'Xid' in msg:
+                m = re.fullmatch(r'NVRM: Xid \(PCI:([0-9a-fA-F:]+)\): (79, GPU has fallen off the bus\.'
+                                 r'|154, GPU recovery action changed from 0x0 \(None\) to 0x1 \(PF FLR\))', msg)
+                require(m and m[1].lower() + '.0' in targets.values(), 'Conflicting Xid')
+                if m[2].startswith('79,'):
+                    xids.add((t, m[1].lower() + '.0'))
+            require(not re.search(r'LAB_REBOOT required=1|ERR_FATAL|Surprise[ _]?Down|Uncorrected|'
+                                  r'UVM.*fatal|OS Reboot|device recovery failed|GPU reset required|'
+                                  r'RmInitAdapter.*fail|Link Down|Card not present', msg, re.I),
+                    'Another kernel fault during root DPC')
+        elif kind == 'bridge_bus_numbers_changed':
+            before = v.get('before')
+            require(b in tree and t >= parent and before and len(before) == 3 and
+                    before[0] == int(b[5:7], 16) and
+                    0 < before[1] == int(children[b][5:7], 16) <= before[2] < 256 and
+                    v.get('after') == ([0, 0, 0] if b == p['upstream'] else [255] * 3),
+                    'Unexpected bridge transition')
+            bridges.add(b)
+        elif kind == 'aer_increase' and v.get('severe'):
+            counter = (v.get('file'), v.get('counter'))
+            require(b == root and t >= parent and v.get('delta') == 1 and
+                    0 <= v.get('before', -1) == v.get('after', 0) - 1 and counter in (
+                    ('aer_dev_fatal', 'CmpltTO'), ('aer_dev_fatal', 'TOTAL_ERR_FATAL'),
+                    ('aer_rootport_total_err_fatal', 'total')), 'Conflicting PCIe counters')
+            if counter == ('aer_dev_fatal', 'CmpltTO'):
+                timeouts.add(t)
+        elif kind == 'gpu_missing_from_nvml':
+            require(v in missing, 'Unrelated missing device')
+        elif kind in ('device_disappeared', 'counter_epoch_changed', 'gpu_recovery_requested',
+                      'nvml_inventory_unknown') or v.get('severe'):
+            require(kind == 'link_width_changed' and b in tree | set(targets.values()),
+                    'Competing hardware event')
+    require(len(xids) == 2 and {b for _, b in xids} == set(targets.values()) and
+            bridges == tree and len(timeouts) == 1, 'Incomplete root DPC or switch reset evidence')
+    first, second = sorted(t for t, _ in xids)
+    require(0 <= second - first <= 3 and 0 <= parent - second <= 1 and
+            parent <= min(v['time'] for v in missing), 'Xids outside root DPC sequence')
+    return dict(config_loss_plan(e, root), evidence=ROOT_CONFIG_LOSS)
 
 
 def config_loss_capture(e, p, incident, xid_events):
@@ -264,6 +367,13 @@ def select(e, incident, now):
             plan = branch(e, roots.pop())
             if set(plan['quarantine_gpu_uuids']) != lost:
                 return skip('Loss does not match enrolled pair')
+            if e['switch_fence'].get('branch_rebuild') is True:
+                try:
+                    confirmed = root_loss_capture(e, plan, incident, now)
+                except (KeyError, TypeError, ValueError) as exc:
+                    return dict(action='hold', reason=str(exc))
+                if confirmed:
+                    return confirmed
         else:
             return skip('No unambiguous enrolled GPU fault')
     except (KeyError, ValueError) as exc:
@@ -307,9 +417,7 @@ def select(e, incident, now):
                     selected = local[1].lower()
                     contained.add(selected)
                     local_events.add((ts, msg))
-                elif local and not single and local[1].lower() == root and msg == (
-                        f'pcieport {root}: DPC: containment event, status:0x1f01: '
-                        'unmasked uncorrectable error detected'):
+                elif local and not single and msg == ROOT_DPC.format(root):
                     # No explicit forwarded ERR_FATAL source. This indication
                     # alone cannot authorize a reset, even with a missing pair.
                     root_events.add(ts)

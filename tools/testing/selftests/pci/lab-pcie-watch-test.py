@@ -4,7 +4,9 @@
 import importlib.util
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+import tempfile
+import time
 import queue
 import threading
 
@@ -14,6 +16,53 @@ spec.loader.exec_module(w)
 
 
 class JournalTests(unittest.TestCase):
+    def test_cached_counters_are_diagnostic_and_missing_is_unknown(self):
+        b = '0000:c0:01.1'
+        def cached(path):
+            name = Path(path).name
+            self.assertIn(name, ('lab_loss_domains', 'aer_dev_fatal', 'aer_dev_nonfatal',
+                                 'aer_dev_correctable', 'aer_rootport_total_err_fatal'))
+            return 'CmpltTO 1\nSDES 0\n' if name == 'aer_dev_fatal' else None
+        with patch.object(w, 'read', side_effect=cached):
+            sample = w.cached_fault_state([b, 'bad-address'])
+        self.assertEqual(list(sample['aer']), [b])
+        self.assertEqual(sample['aer'][b]['aer_dev_fatal'], {'CmpltTO': 1, 'SDES': 0})
+        self.assertIsNone(sample['aer'][b]['aer_dev_nonfatal'])
+        self.assertIsNone(sample['loss_domains'])
+
+    def test_pair_capture_during_first_xid_cooldown(self):
+        when = time.time() - 1
+        root = '0000:c0:01.1'
+        events, history, inventory = [], [], {}
+        for i in (0, 1):
+            b = '0000:c%d:00.0' % (3 + i)
+            u = 'GPU-%d' % i
+            inventory[u] = dict(path=[root, '0000:c1:00.0', '0000:c2:0%d.0' % i, b])
+            events.append(dict(boot='ab-cd', kind='gpu_missing_from_nvml', uuid=u, bdf=b, severe=True, time=when))
+            history.append(dict(boot='abcd', kind='kernel', realtime_us=str(int((when-4+i*2)*1e6)),
+                                message='NVRM: Xid (PCI:%s): 79, GPU has fallen off the bus.' % b[:-2]))
+        history.append(dict(boot='abcd', kind='kernel', realtime_us=str(int((when-1.99)*1e6)),
+                            message='pcieport ' + root + ': DPC: containment event, status:0x1f01: '
+                                    'unmasked uncorrectable error detected'))
+        self.assertTrue(w.pair_followup(events, history, inventory, 'ab-cd', when))
+        for subset in (history[1:], history[:-1], [*history[:2], dict(history[2], boot='wrong')]):
+            self.assertFalse(w.pair_followup(events, subset, inventory, 'ab-cd', when))
+        self.assertFalse(w.pair_followup(events[:1], history, inventory, 'ab-cd', when))
+        self.assertFalse(w.pair_followup(events, history, inventory, 'ab-cd', when+10))
+        with tempfile.TemporaryDirectory() as directory, patch.object(w, 'switches', return_value={}), \
+                patch.object(w, 'read', return_value=None), \
+                patch.object(w, 'gpu_snapshot', return_value={}), patch.object(w, 'command', return_value={}):
+            r = w.Recorder.__new__(w.Recorder)
+            r.directory = r.incidents = Path(directory)
+            r.inventory, r.event_window, r.boot = inventory, history, 'ab-cd'
+            r.history, r.labels, r.identity = [], {}, {}
+            r.disk_check = r.prune = Mock()
+            r.last_full = r.last_severe = time.monotonic()
+            r.last_pair, r.last_capture = -1e12, {}
+            self.assertIsNone(r.capture(events[:1]))
+            self.assertTrue(r.capture(events))
+            self.assertIsNone(r.capture(events))
+
     def test_reboot_decision_and_rxerr(self):
         message = 'NVRM: LAB_REBOOT required=1 origin=uvm-channel instance=0x6 cause=0x4f detail=0x1'
         self.assertTrue(w.FAULT.search(message))

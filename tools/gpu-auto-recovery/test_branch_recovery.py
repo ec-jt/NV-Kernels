@@ -34,7 +34,7 @@ class WitnessTests(unittest.TestCase):
 
     def test_refs_shared_and_closed(self):
         b = ['0000:04:00.0', '0000:05:00.0']
-        for state in ('1 0 2', '4 0 2', '3 1 2', '3 0 1', '3 0 0', '0 0 2'):
+        for state in ('1 0 2', '4 0 2', '3 1 2', '3 0 1', '3 0 0', '0 0 2', '5 0 2', '6 0 2'):
             rows = branch.domains(f'{b[0]} 2 3 0 2\n{b[1]} 3 {state}')
             with self.assertRaises(ValueError):
                 branch.lost_pair(rows, b)
@@ -319,20 +319,120 @@ class ReconstructionTests(unittest.TestCase):
         self.w.run.assert_not_called()
         self.assertEqual(self.operations, [])
 
+    def root_loss(self):
+        # Relative timestamps from .106, with the fixture topology. The
+        # counter and bridge payloads model the recorder's delta format.
+        self.reset_tree()
+        import switch_windows
+        patcher = patch.object(switch_windows, 'ROOT', self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        cfg = self.root_port / 'config'
+        cfg.write_bytes(cfg.read_bytes().ljust(256, b'\0') + bytes.fromhex('1d00000000000900001f0000'))
+        p = self.p
+        self.i['gpu_after']['truncated'] = False
+        events = self.i['recent_events']
+        for event, ts in zip(events, ('136602249', '138616995')):
+            event['realtime_us'] = ts
+        events.append(dict(kind='kernel', boot='abcd', realtime_us='138617265',
+                           message=sf.ROOT_DPC.format(p['root_port'])))
+        events.append(dict(kind='kernel', boot='abcd', realtime_us='138905000',
+                           message='pcieport ' + p['root_port'] + ': AER: device recovery failed'))
+        sample = dict(boot='ab-cd', time=155, severe=True)
+        for b, before, after in zip([p['upstream'], *p['ports']],
+                                    ([1, 2, 4], [2, 3, 3], [2, 4, 4]),
+                                    ([0] * 3, [255] * 3, [255] * 3)):
+            events.append(dict(sample, kind='bridge_bus_numbers_changed', bdf=b, before=before, after=after))
+        events.append(dict(sample, kind='aer_increase', bdf=p['root_port'], file='aer_dev_fatal',
+                           counter='CmpltTO', before=0, after=1, delta=1))
+        self.i['trigger'] = [dict(sample, kind='gpu_missing_from_nvml', uuid=u, time=199.99,
+                                  bdf=self.e['gpus'][u]['bdf']) for u in p['quarantine_gpu_uuids']]
+        events.extend(deepcopy(self.i['trigger']))
+        for b in p['quarantine_gpu_bdfs']:
+            self.rows[b] = (*self.rows[b][:3], 2)
+        self.w.plan = dict(p, evidence=sf.ROOT_CONFIG_LOSS)
+        self.assertEqual(self.plan(), self.w.plan)
+
+    def test_root_dpc_evidence_and_expiry(self):
+        self.root_loss()
+        good = deepcopy(self.i)
+        self.assertEqual(self.plan(attempt_used=True)['action'], 'wait')
+        for pos, change in [(0, dict(boot='other')), (1, dict(realtime_us='145000000')),
+                            (0, dict(realtime_us='109000000')), (2, dict(realtime_us='138000000')),
+                            (4, dict(after=[1, 2, 4])), (5, dict(before=None)), (5, dict(before=[2, 4, 4])),
+                            (6, dict(bdf='0000:11:00.0')), (7, dict(counter='SDES')),
+                            (7, dict(delta=2)), (7, dict(after=0)), (7, dict(bdf='0000:10:03.1'))]:
+            self.i = deepcopy(good)
+            self.i['recent_events'][pos].update(change)
+            self.assertNotEqual(self.plan()['action'], 'recover_switch', change)
+        for msg in ('NVRM: LAB_REBOOT required=1', 'NVRM: Xid (PCI:0000:13:00): 79, GPU has fallen off the bus.',
+                    'NVRM: Xid (PCI:0000:03:00): 79, GPU has fallen off the bus.',
+                    'pcieport 0000:10:03.1: AER: device recovery failed', 'NVRM: Xid (PCI:0000:03:00): 154, OS Reboot',
+                    'NVRM: GPU 0000:13:00.0: GPU has fallen off the bus.'):
+            self.i = deepcopy(good)
+            self.i['recent_events'].append(dict(kind='kernel', boot='abcd', realtime_us='139000000', message=msg))
+            self.assertEqual(self.plan()['action'], 'hold', msg)
+        for key, value in [('time', 180), ('boot', 'other'), ('uuid', 'gpu7'), ('bdf', '0000:13:00.0')]:
+            self.i = deepcopy(good)
+            self.i['trigger'][0][key] = value
+            self.assertEqual(self.plan()['action'], 'hold')
+        self.i = deepcopy(good)
+        self.i['switch_status_after']['0000:11:00.1']['status']['rc'] = 1
+        self.assertEqual(self.plan()['action'], 'hold')
+        self.i = deepcopy(good)
+        self.i['gpu_after']['gpus']['gpu2']['recovery_action'] = 'Reset'
+        self.assertEqual(self.plan()['action'], 'hold')
+        self.i = good
+        self.e['armed_at'] = 137
+        self.assertNotEqual(self.plan()['action'], 'recover_switch')
+
+    def test_root_dpc_requires_both_terminal_witnesses_and_closed_guards(self):
+        self.root_loss()
+        b = self.p['quarantine_gpu_bdfs'][0]
+        spend = Mock()
+        for bad in [(0, 0, 2), (3, 0, 0), (3, 1, 2), (4, 0, 2), (5, 0, 2)]:
+            self.rows[b] = (0, *bad)
+            with self.assertRaisesRegex(ValueError, 'independently lost'):
+                branch.recover(self.w, Mock(), spend, self.file)
+        self.rows[b] = (0, 3, 0, 2)
+        cfg = self.root_port / 'config'
+        idle = cfg.read_bytes()
+        for status in (1, 8, 16):
+            def change():
+                cfg.write_bytes(idle[:264] + bytes([status]) + idle[265:])
+            with self.assertRaisesRegex(ValueError, 'DPC still active'):
+                branch.recover(self.w, change, spend, self.file)
+            cfg.write_bytes(idle)
+        (self.root / self.p['management'] / 'config').write_bytes(bytes(64))
+        with self.assertRaisesRegex(ValueError, 'Management'):
+            branch.recover(self.w, Mock(), spend, self.file)
+        spend.assert_not_called()
+        self.assertEqual(self.operations, [])
+
+    def test_preclosed_root_dpc_pair_returns(self):
+        self.run_closed_branch('both', preclosed=True)
+
+    def test_preclosed_root_partial_no_fence_or_retry(self):
+        self.run_closed_branch('partial', preclosed=True)
+
     def test_closed_branch_reconstruction(self):
         self.run_closed_branch('both')
 
     def test_partial_config_loss_never_retries_or_persists(self):
         self.run_closed_branch('partial')
 
-    def run_closed_branch(self, returning):
+    def run_closed_branch(self, returning, preclosed=False):
         self.returning = returning
-        guard = self.reset_tree()
+        if preclosed:
+            self.root_loss()
+        else:
+            guard = self.reset_tree()
         p = self.w.plan
         self.w.r['survivors'] = self.full
         def close(args, timeout):
             if args == ['udevadm', 'settle', '--timeout=30']:
                 return
+            self.assertFalse(preclosed)
             self.assertEqual(args[-2:], [str(guard), p['upstream']])
             self.operations.append('close')
             for b in p['quarantine_gpu_bdfs']:
@@ -356,7 +456,8 @@ class ReconstructionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'did not return'):
                     sf.execute(self.w, Mock(), spend, self.file)
             persist.assert_not_called()
-        self.assertEqual(self.operations, ['close', 'remove', 'remove', 'reset_subordinate', 'rescan'])
+        self.assertEqual(self.operations, ([] if preclosed else ['close']) +
+                         ['remove', 'remove', 'reset_subordinate', 'rescan'])
         spend.assert_called_once()
         self.w.capture_and_drain.assert_not_called()
         self.w.unload_driver.assert_not_called()

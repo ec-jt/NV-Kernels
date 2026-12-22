@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 
-VERSION = "1.3"
+VERSION = "1.4"
 BDF = re.compile(r"\b[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]\b")
 FAULT = re.compile(r"NVRM:.*(?:Xid|fallen|RmInitAdapter|GPU.*lost|LAB_REBOOT)|LAB_REBOOT|LAB\|GPU-REV RxErr|PCIe Bus Error|"
                    r"AER:.*(?:error|fail|received|recover)|DPC:.*(?:containment|fail)|"
@@ -243,6 +243,52 @@ def related(events, inventory):
         "interpretation": "Includes collateral GPUs under a reporting root/bridge; earliest reporter is not proof of the failed component."}
 
 
+def cached_fault_state(paths):
+    """Sample kernel-maintained state without probing BARs or switch mailboxes.
+    Busy or absent telemetry stays unknown. This is never reset authority."""
+    result = {"time": time.time(), "loss_domains": read("/sys/module/nvidia/parameters/lab_loss_domains"),
+              "aer": {}}
+    for b in sorted(paths)[:32]:
+        if BDF.fullmatch(b):
+            result["aer"][b] = {name: counters(read(ROOT / b / name)) or None
+                                for name in ("aer_dev_fatal", "aer_dev_nonfatal",
+                                             "aer_dev_correctable", "aer_rootport_total_err_fatal")}
+    result["finished"] = time.time()
+    return result
+
+
+def pair_followup(events, history, inventory, boot, now):
+    """Evidence only. A first Xid can consume the normal severe cooldown
+    before the slow NVML sample has recorded the loss of both siblings."""
+    lost = [v for v in events if v.get("kind") == "gpu_missing_from_nvml"]
+    if len(lost) != 2:
+        return False
+    targets, paths = set(), []
+    for event in lost:
+        row = inventory.get(event.get("uuid"), {})
+        path = row.get("path", [])
+        if (len(path) < 4 or path[-1] != event.get("bdf") or event.get("boot") != boot
+                or not now - 5 <= event.get("time", 0) <= now):
+            return False
+        targets.add(path[-1])
+        paths.append(path)
+    if len(targets) != 2 or paths[0][:-2] != paths[1][:-2] or paths[0][-2] == paths[1][-2]:
+        return False
+    root = paths[0][-4]
+    seen, dpc = set(), False
+    for event in history:
+        if event.get("kind") != "kernel" or str(event.get("boot")).replace("-", "") != boot.replace("-", ""):
+            continue
+        us = str(event.get("realtime_us"))
+        if not us.isdecimal() or not (now - 90) * 1e6 <= int(us) <= now * 1e6:
+            continue
+        msg = event.get("message", "")
+        if msg.startswith("pcieport " + root + ": DPC: containment event, status:0x1f01:"):
+            dpc = True
+        seen.update(b.lower() + ".0" for b in re.findall(r"Xid \(PCI:([0-9a-fA-F:]+)\):\s*79\b", msg))
+    return dpc and seen == targets
+
+
 class Journal:
     def __init__(self, cursor=None):
         self.queue = queue.Queue(maxsize=4096)
@@ -302,6 +348,7 @@ class Recorder:
         self.last_heavy = 0
         self.last_full = -1e12
         self.last_severe = -1e12
+        self.last_pair = -1e12
         self.start = time.time()
         self.sample_log = self.logger("samples")
         self.event_log = self.logger("events")
@@ -370,7 +417,8 @@ class Recorder:
             self.switch_state = switches()
         self.inventory = mapping(self.gpu.get("gpus", {}), snapshot["pci"], self.switch_state, self.inventory)
         self.save_inventory()
-        snapshot.update(boot=self.boot, gpu=self.gpu)
+        snapshot.update(boot=self.boot, gpu=self.gpu,
+                        loss_domains=read("/sys/module/nvidia/parameters/lab_loss_domains"))
         self.sample_log.info(json.dumps(snapshot, separators=(",", ":")))
         self.history.append(snapshot)
         self.previous = snapshot
@@ -380,32 +428,38 @@ class Recorder:
         now = time.monotonic()
         severe = any(e.get("severe") for e in events)
         signature = json.dumps(sorted(set((e.get("kind", "kernel"), e.get("bdf", "")) for e in events)))
-        if not manual and (now - (self.last_severe if severe else self.last_full) < (60 if severe else 600)
-                           or now - self.last_capture.get(signature, -1e12) < 600):
+        followup = (not manual and severe and now - self.last_pair >= 90 and
+                    pair_followup(events, self.event_window, self.inventory, self.boot, time.time()))
+        if not manual and not followup and (
+                now - (self.last_severe if severe else self.last_full) < (60 if severe else 600)
+                or now - self.last_capture.get(signature, -1e12) < 600):
             return None
         self.disk_check()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         correlation = related(events, self.inventory)
+        bdfs = set(correlation["reporting_bdfs"])
+        for g in correlation["potentially_affected_gpus"].values():
+            bdfs.update(g["path"])
         # Save the first evidence before any slower NVML/mailbox diagnostics.
         first = {"identity": self.identity, "captured_at": time.time(), "manual": manual,
                  "trigger": events, "correlation": correlation, "inventory": self.inventory,
                  "labels": self.labels, "before": list(self.history), "recent_events": list(self.event_window),
-                 "limitations": NOTE}
+                 "cached_before_probes": cached_fault_state(bdfs), "limitations": NOTE}
         path = self.incidents / (stamp + ".json")
         atomic(path, first)
         self.prune()
+        if followup:
+            self.last_pair = now
         self.last_full = now
         if severe:
             self.last_severe = now
         self.last_capture[signature] = now
         self.switch_state = switches()
         first["switch_status_after"] = self.switch_state
-        bdfs = set(correlation["reporting_bdfs"])
-        for g in correlation["potentially_affected_gpus"].values():
-            bdfs.update(g["path"])
         first["pci_details_after"] = {b: command(["lspci", "-Dnnvv", "-s", b], timeout=3, limit=24000)
                                        for b in sorted(bdfs)[:24] if BDF.fullmatch(b)}
         first["gpu_after"] = gpu_snapshot()
+        first["cached_after_probes"] = cached_fault_state(bdfs)
         if Path("/dev/ipmi0").exists():
             first["bmc_after"] = {key: command(["ipmitool", *args], timeout=5, limit=24000) for key, args in (
                 ("clock", ["sel", "time", "get"]), ("chassis", ["chassis", "status"]),
@@ -468,7 +522,7 @@ class Recorder:
                    "last_sample_at": self.previous.get("time"), "last_gpu_query_rc": self.gpu.get("rc"),
                    "visible_gpus": len(self.gpu.get("gpus", {})), "remembered_gpus": len(self.inventory),
                    "known_missing_gpu_uuids": sorted(set(self.inventory) - set(self.gpu.get("gpus", {}))) if self.gpu.get("rc") == 0 else None,
-                   "full_capture_minimum_interval_seconds": {"ordinary": 600, "severe": 60},
+                   "full_capture_minimum_interval_seconds": {"ordinary": 600, "severe": 60, "pair_followup": 90},
                    "limitations": NOTE})
             time.sleep(2)
 

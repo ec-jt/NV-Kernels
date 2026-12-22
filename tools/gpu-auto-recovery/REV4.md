@@ -105,7 +105,41 @@ check does not configure DPC, change the boot inventory or arm recovery.
    configuration, mailbox and GPU records. The transition identifies a
    software decision, not necessarily the electrical cause of a drop.
 
-## Switch configuration loss with the uplink still up
+## Paired loss followed by root DPC
+
+Use the V2 NVIDIA and UVM pair together. Keep all eight guarded identities
+and the branch reconstruction opt-in. After independent UVM teardown the
+PCI device retains idle eligibility until its next UVM registration. Only
+a confirmed RM Xid 79 disconnect can claim that idle state. The driver
+avoids a second hardware crash probe on that terminal instance. Shared
+dependencies and reboot requests still block local recovery.
+
+Recorder 1.4 can save one extra incident per 90 seconds for a newly
+missing sibling pair after two Xids and root DPC. It records cached driver
+states and AER counters around the slower probes for diagnosis. The
+controller accepts a lookback of up to 90 seconds only for this fresh
+two-UUID NVML trigger. The ordinary 45-second correlation, 180-second
+maximum age, arming time, telemetry and attempt checks still apply.
+
+The two Xids must fall within three seconds, followed within one second
+by one root 0x1f01 DPC. Require a new fatal completion timeout on that
+root, three matching bridge bus changes, a single failed management
+mailbox and six healthy survivors. Neither the DPC status nor the timeout
+identifies the initiating component. The selector derives all addresses
+from enrollment. It rejects other faults and incomplete records.
+
+Before consuming authorization and again before removal, require inactive
+hardware DPC at the root, both uplinks at Gen4 ×16, disabled switch decoding,
+zero upstream bus numbers, inaccessible ports and endpoints, and both
+driver rows independently lost with no users and closed guards. Do not
+close the guards again. The branch alone gets one reset and rescan with
+the shared driver resident. This path has no job drain, persistence stop,
+window resize, new persistent fence, retry or reboot fallback. An incomplete
+return requires review. Check ongoing survivor workloads throughout and
+validate all eight before rearm. A simulation does not establish live
+workload continuity or correct the initiating hardware fault.
+
+## Switch configuration loss with the uplink still up and no DPC
 
 This experimental path requires the separate [branch guard](branch-guard/README.md).
 The rev4m1 deployment bundle predates it. For a fully guarded eight-card
@@ -136,7 +170,9 @@ Validate GDS and GPUDirect RDMA with real applications before promotion.
 
 Read-only driver witness rows in `/sys/module/nvidia/parameters/lab_loss_domains`
 are PCI address, minor, loss state, usage count and PCI guard. Loss states
-0, 1, 2, 3, 4 and 5+ mean off, independent, shared, lost, lost while
-shared and multi-GPU VA holds. Guard values -1, 0, 1 and 2 mean unmanaged,
+0, 1, 2, 3 and 4 mean off, independent, shared, lost and lost while
+shared. In the V2 pair, 5 means retired independent parent and 6+ means
+multi-GPU VA holds. Older modules count VA holds from 5. Only state 3
+qualifies for branch removal. Guard values -1, 0, 1 and 2 mean unmanaged,
 open, temporarily paused and closed. A busy or incomplete read is a veto.
 Never override it to force recovery.

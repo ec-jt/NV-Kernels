@@ -121,6 +121,11 @@ class BranchPending(ValueError):
 
 def reset_snapshot(p):
     check_bus(p)
+    if p.get('evidence') == sf.ROOT_CONFIG_LOSS:
+        # The software epoch remains closed on the old children. Hardware
+        # containment and the interrupt must have completed at the parent.
+        from switch_windows import dpc
+        require(not dpc(p['root_port'], False)[0] & 0x19, 'Root DPC still active')
     for b in (p['root_port'], p['upstream']):
         require(read(ROOT / b / 'current_link_width') == '16' and
                 read(ROOT / b / 'current_link_speed') == '16.0 GT/s PCIe',
@@ -242,6 +247,7 @@ class Continuity:
         if b == p['upstream']:
             if p.get('evidence') == sf.CONFIG_LOSS:
                 require(w.r.get('switch_admission_closed') is True, 'Missing branch closure')
+            if p.get('evidence') in (sf.CONFIG_LOSS, sf.ROOT_CONFIG_LOSS):
                 reset_snapshot(p)
             else:
                 check_bus(p)
@@ -269,8 +275,7 @@ def prepare(w):
     sf.confirm(w, p)
     proof = Continuity(w)
     live.checked_tree(w)
-    config_loss = p.get('evidence') == sf.CONFIG_LOSS
-    if config_loss:
+    if p.get('evidence') == sf.CONFIG_LOSS:
         initial = ready_to_close(w, allow_persistence=True)
     else:
         proof.before_remove(w, p['upstream'])
@@ -291,6 +296,8 @@ def recover(w, recheck, consume, enrollment):
                 'Target changed before persistence release')
         proof.check(w)
     recheck()
+    if p.get('evidence') == sf.ROOT_CONFIG_LOSS:
+        proof.before_remove(w, p['upstream'])
     consume(w)
     w.r.update(branch_driver_kept=True, drain_scope=p['quarantine_gpu_uuids'],
                survivor_processes=proof.start[1], driver_witness=proof.start[0])
@@ -310,7 +317,8 @@ def recover(w, recheck, consume, enrollment):
             from branch_persistence import resume
             resume(w)
     proof.check(w)
-    require(complete or not config_loss, 'Branch did not return intact. Leave boot policy unchanged for review')
+    require(complete or p.get('evidence') not in (sf.CONFIG_LOSS, sf.ROOT_CONFIG_LOSS),
+            'Branch did not return intact. Leave boot policy unchanged for review')
     failed = [] if complete else p['quarantine_gpu_uuids']
     expected = sorted(set(e['gpus']) - set(failed))
     rows = witness()
