@@ -25,12 +25,20 @@ def enabled(e):
     return sf.per_gpu(e) and e['switch_fence'].get('auto_rearm') is True
 
 
-def project(base, offline, armed_at):
+def project(base, offline, armed_at, resumed=None):
     """Derive a runtime inventory without changing the boot gate's authority."""
     require(enabled(base) and set(offline) < set(base['gpus']), 'Invalid survivor set')
     e = copy.deepcopy(base)
     e['armed_at'] = armed_at
     e['offline'] = {u: e['gpus'].pop(u) for u in sorted(offline)}
+    if resumed:
+        require(resumed['uuid'] in e['offline'] and resumed['boot'] != base['boot']
+                and 'offline_mount' in base['switch_fence'].get('idle_guard', {}),
+                'Invalid cross-boot fence')
+        e['boot'] = resumed['boot']
+        e['resumed_fence'] = resumed
+        b = e['offline'][resumed['uuid']]['bdf']
+        e['fenced_functions'] = {n: base['pci'][n] for n in (b, b[:-1] + '1')}
     if 'managed_pairs' in e['switch_fence']:
         e['switch_fence']['managed_pairs'] = [p for p in e['switch_fence']['managed_pairs']
                                                if set(p) <= set(e['gpus'])]
@@ -53,7 +61,7 @@ def active(base, control, enrollment):
         return base
     cycle = control['auto_cycle']
     require(sf.digest(enrollment) == cycle['enrollment_sha256'], 'Original enrollment changed')
-    return project(base, cycle['offline'], cycle['armed_at'])
+    return project(base, cycle['offline'], cycle['armed_at'], cycle.get('resumed_fence'))
 
 
 def marker(base, enrollment, offline):
@@ -71,8 +79,30 @@ def verify_marker(base, enrollment, offline):
             'Missing or changed cumulative fence')
 
 
+def verify_boot_pin(e):
+    """Require a zero-width, unbound, driver-fenced position after boot."""
+    resumed = e['resumed_fence']
+    g = e['offline'][resumed['uuid']]
+    port = ROOT / g['port']
+    require(e['boot'] == resumed['boot'] == read('/proc/sys/kernel/random/boot_id')
+            and str(port.resolve()) == e['pci'][g['port']]['path']
+            and read(port / 'current_link_width') == '0', 'Fenced port changed or retrained')
+    children = {p.name for p in ROOT.iterdir() if port.resolve() in p.resolve().parents}
+    require(children == set(e['fenced_functions']) == {g['bdf'], g['bdf'][:-1] + '1'},
+            'Unexpected functions at the fenced position')
+    for b, row in e['fenced_functions'].items():
+        p = ROOT / b
+        require(str(p.resolve()) == row['path'] and p.resolve().parent == port.resolve()
+                and all(read(p / k) == row[k] for k in ('vendor', 'device', 'class'))
+                and not (p / 'driver').exists(), 'Fenced function moved or bound')
+    require(read(ROOT / g['bdf'] / 'driver_override') == sf.FENCE, 'GPU fence changed')
+
+
 def check_pins(e):
-    for g in e.get('offline', {}).values():
+    for u, g in e.get('offline', {}).items():
+        if e.get('resumed_fence', {}).get('uuid') == u:
+            verify_boot_pin(e)
+            continue
         b = g['bdf']
         path = ROOT / b
         if not path.exists():
@@ -87,7 +117,7 @@ def check_pins(e):
 def verify_prior(e, enrollment):
     base = json.loads(enrollment.read_text())
     offline = set(e.get('offline', {}))
-    require(e == (project(base, offline, e['armed_at']) if 'offline' in e else base),
+    require(e == (project(base, offline, e['armed_at'], e.get('resumed_fence')) if 'offline' in e else base),
             'Enrollment changed')
     verify_marker(base, enrollment, offline)
     check_pins(e)
@@ -98,7 +128,7 @@ def persist(w, enrollment, targets):
     base = json.loads(enrollment.read_text())
     e, plan = w.e, w.plan
     old = set(e.get('offline', {}))
-    require(e == (project(base, old, e['armed_at']) if 'offline' in e else base),
+    require(e == (project(base, old, e['armed_at'], e.get('resumed_fence')) if 'offline' in e else base),
             'Enrollment changed before fencing')
     selected = {u for u in plan['quarantine_gpu_uuids'] if e['gpus'][u]['bdf'] in targets}
     require(selected and sorted(targets) == sorted(e['gpus'][u]['bdf'] for u in selected),
@@ -145,6 +175,8 @@ def schedule(control, e, enrollment, result):
     verify_marker(json.loads(enrollment.read_text()), enrollment, old | newly)
     pending_cycle = dict(enrollment_sha256=sf.digest(enrollment),
                          offline=sorted(old | newly), boot=e['boot'])
+    if 'resumed_fence' in e:
+        pending_cycle['resumed_fence'] = e['resumed_fence']
     if live.native(e):
         require(result.get('native_workloads') == 'held_for_binding_review'
                 and result.get('native_hold'), 'Missing native launch hold evidence')
@@ -247,6 +279,82 @@ def guards(c, e, enrollment, offline):
     verify_marker(c.load(enrollment), enrollment, offline)
 
 
+def revalidate_fenced(c, control, *, dry=False):
+    """Recheck the same seven idle survivors without replacing the boot fence or budget."""
+    path = c.STATE / 'control.json'
+    enrollment = c.STATE / 'enrollment.json'
+    base = c.load(enrollment)
+    boot = read('/proc/sys/kernel/random/boot_id')
+    cfg = c.load(c.CONFIG)
+    cycle = control['auto_cycle']
+    offline = cycle['offline']
+    require(control['state'] in ('armed', 'boot_revalidation_pending') and control['armed']
+            and not control['attempt_used'] and 'rearm_pending' not in control
+            and len(offline) == 1 and control['isolated_uuids'] == offline
+            and cycle['enrollment_sha256'] == sf.digest(enrollment)
+            and active(base, control, enrollment)['boot'] != boot and base['boot'] != boot
+            and cfg.get('revalidate_after_boot') is True and enabled(base)
+            and base['switch_fence'].get('branch_rebuild') is True
+            and 'offline_mount' in base['switch_fence'].get('idle_guard', {})
+            and not base.get('isolated_connections') and not base.get('native_units')
+            and not base.get('native_job_adapters') and len(base['gpus']) == 8
+            and not (c.STATE / 'QUARANTINE').exists(), 'Fence needs operator review')
+    resumed = dict(boot=boot, uuid=offline[0])
+    e = project(base, offline, cycle['armed_at'], resumed)
+    require(sorted(e['gpus']) == control['active_uuids'] and len(e['gpus']) == 7
+            and not any(Path('/sys/module', n).exists() for n in ('nvidia_drm', 'nvidia_modeset'))
+            and Path('/sys/module/nvidia_fs').exists() == base['nvidia_fs'],
+            'Survivor registration or module inventory changed')
+    guards(c, e, enrollment, offline)
+    inv = c.load(c.WATCH / 'inventory.json')
+    require(inv['identity']['boot'].replace('-', '') == boot.replace('-', '')
+            and inv['identity']['host_uuid'] == base['host_uuid'], 'Stale recorder inventory')
+    snap = pci()
+    for u, g in e['gpus'].items():
+        p = e['ports'][g['port']]
+        chain = [g['root_port'], p['upstream'], g['port'], g['bdf']]
+        require(inv['gpus'][u]['path'] == chain and
+                inv['gpus'][u]['switch']['management_bdf'] == p['management'],
+                'Survivor path changed')
+        for b in chain + [p['management']]:
+            require(all(snap[b][key] == base['pci'][b][key] for key in sf.PCI_FIELDS + ('resource',)),
+                    'PCI identity or allocation changed')
+    result = dict(survivors={u: dict(bdf=g['bdf'], width=g['width'], action='None')
+                             for u, g in e['gpus'].items()}, managed_after=[])
+    def settled_sample():
+        # Wait for the recorder to drain current kernel messages before either sample.
+        for _ in range(20):
+            if c.load(c.WATCH / 'status.json')['state'] != 'catching_up':
+                break
+            time.sleep(1)
+        return sample(c, e, result)
+    stamp = settled_sample()
+    require(sf.digest(e['peer_check']) == e['peer_sha256'], 'Peer probe changed')
+    validation = final_check(c, e, result)
+    w = Executor(e, {'action': 'preflight', 'expected_survivors': sorted(e['gpus'])})
+    w.r.update(manual_maintenance=True, branch_driver_kept=True)
+    w.start_kernel_log_window()
+    w.validate(Path(__file__).with_name('roundtrip.py').read_text(), expected=sorted(e['gpus']))
+    require(len(w.r['cuda_tests']) == 7 and len(w.r['peer_tests']) == 3
+            and settled_sample() == stamp, 'Incomplete validation or incident during recheck')
+    guards(c, e, enrollment, offline)
+    verify_prior(e, enrollment)
+    require(c.load(path) == control and sf.digest(enrollment) == cycle['enrollment_sha256']
+            and not (c.STATE / 'QUARANTINE').exists(), 'Authorization changed')
+    w.r.update(passed=True)
+    w.phase('fenced_boot_validated')
+    if dry:
+        return
+    now = time.time()
+    require(now > stamp[1], 'Invalid incident cutoff')
+    updated = dict(control, state='armed', previous_boot=active(base, control, enrollment)['boot'],
+                   revalidated_after_boot=True, validation=validation, boot_validation=str(w.w),
+                   auto_cycle=dict(cycle, armed_at=now, resumed_fence=resumed))
+    updated.pop('revalidation_error', None)
+    updated.pop('last_revalidation', None)
+    atomic(path, updated)
+
+
 def observe(c, control):
     """Called with the maintenance lock. The spent record remains until commit."""
     path = c.STATE / 'control.json'
@@ -256,9 +364,9 @@ def observe(c, control):
     base = c.load(enrollment)
     if read('/proc/sys/kernel/random/boot_id') != p['boot']:
         return
-    require(enabled(base) and base['boot'] == p['boot'] and
+    require(enabled(base) and p.get('resumed_fence', base)['boot'] == p['boot'] and
             sf.digest(enrollment) == p['enrollment_sha256'], 'Changed enrollment or boot')
-    e = project(base, p['offline'], base['armed_at'])
+    e = project(base, p['offline'], base['armed_at'], p.get('resumed_fence'))
     result = c.load(Path(control['attempt']) / 'result.json')
     require(pending(control) and result['passed'] and result['phase'] == control['state']
             and result['survivor_admission_opened'] and result['plan'] == control['plan']
@@ -299,6 +407,8 @@ def observe(c, control):
     armed = time.time()
     require(armed > control['finished'] and armed > stamp[1], 'Non-monotonic incident cutoff')
     cycle = dict(armed_at=armed, offline=p['offline'], enrollment_sha256=p['enrollment_sha256'])
+    if 'resumed_fence' in p:
+        cycle['resumed_fence'] = p['resumed_fence']
     renewed = dict(state='armed', armed=True, attempt_used=False, budget_id=str(time.time_ns()),
                    enrolled_at=armed, auto_cycle=cycle, recovery_times=history,
                    previous_budget_id=control['budget_id'], previous_attempt=control['attempt'],

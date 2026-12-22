@@ -39,6 +39,24 @@ def quarantine_valid(config,probe,boot_policy=False):
   q=load(STATE/'QUARANTINE');source=q['plan']['source_port'];uuid=q['plan']['quarantine_gpu_uuid']
   assert any(x['port']==source and x['gpu_uuid']==uuid for x in config.get('isolated_connections',[])), 'Quarantine missing verified isolation'
  probe.validate_isolations(boot_policy=boot_policy)
+def reviewed_expansion(config,old,gpus,devices,boot):
+ """Check explicitly reviewed additions to a legacy Docker-only registration."""
+ if set(old['gpus'])==set(gpus):return False
+ check=config.get('reviewed_expansion') or {}
+ assert check.get('boot')==boot and check.get('previous')==hashlib.sha256((STATE/'enrollment.json').read_bytes()).hexdigest(),'GPU inventory change requires review'
+ assert old['host_uuid']==config['host_uuid'] and set(old['gpus'])<set(gpus) and len(gpus)==8
+ assert not any(record.get(key) for record in (config,old) for key in ('switch_fence','native_units','native_job_adapters','isolated_connections','offline'))
+ assert not any((STATE/name).exists() for name in ('switch-fence.json','QUARANTINE','storage-offline'))
+ assert check['gpus']==gpus and all(gpus[u]==g for u,g in old['gpus'].items()),'GPU topology changed'
+ from reversible import verify_profile
+ for g in gpus.values():verify_profile(devices,g['bdf'])
+ return True
+
+def expansion_idle():
+ assert command(['systemctl','is-active','docker.service'])=='active'
+ assert not command(['docker','ps','-q','--no-trunc']),'Waiting for idle Docker'
+ assert not command(['nvidia-smi','--query-compute-apps=pid','--format=csv,noheader']),'Waiting for idle GPUs'
+
 def enrollment(new_attempt=False,after_boot=False):
  assert os.geteuid()==0
  assert CONFIG.stat().st_uid==0 and not CONFIG.stat().st_mode&0o022, 'Enrollment config must be root-owned and not writable by other users'
@@ -100,6 +118,10 @@ def enrollment(new_attempt=False,after_boot=False):
   e['boot_isolation']=boot_snapshot(config)
  probe=Executor(e,{'action':'preflight'});probe.resource_check({u:{**g,'action':'None'} for u,g in gpus.items()})
  quarantine_valid(config,probe,boot_policy=after_boot)
+ expanding=False
+ if after_boot and config.get('reviewed_expansion'):
+  expanding=reviewed_expansion(config,load(STATE/'enrollment.json'),gpus,snapshot,boot)
+  if expanding:expansion_idle()
  containers=probe.preflight_workloads()
  if e.get('switch_fence',{}).get('live_first'):
   from live_switch import preflight
@@ -108,6 +130,7 @@ def enrollment(new_attempt=False,after_boot=False):
  if after_boot:
   old=load(STATE/'enrollment.json')
   for u,g in gpus.items():
+   if expanding and u not in old['gpus']:continue
    assert g['width']>=old['gpus'][u]['width'],'Link width shrank after boot'
    oldbars=[tuple(int(x,16) for x in l.split()) for l in old['pci'][old['gpus'][u]['bdf']]['resource'].splitlines()]
    newbars=[tuple(int(x,16) for x in l.split()) for l in snapshot[g['bdf']]['resource'].splitlines()]
@@ -118,6 +141,11 @@ def enrollment(new_attempt=False,after_boot=False):
  assert probe.gpu()=={u:{'bdf':g['bdf'],'action':'None','width':g['width']} for u,g in gpus.items()}
  probe.resource_check(gpus)
  probe.check_kernel_log_window()
+ if expanding:
+  expansion_idle()
+  assert heartbeat['journal_queue_drops']==0
+  assert reviewed_expansion(config,old,gpus,pci(),boot) and load(STATE/'control.json')==previous
+  assert not any((STATE/name).exists() for name in ('HOLD','pending-boot-isolation.json'))
  if 'offline_mount' in e.get('switch_fence',{}).get('idle_guard',{}):
   from live_switch import verify_idle
   verify_idle(probe)
@@ -229,7 +257,12 @@ def tick():
    control=load(STATE/'control.json')
    if not control.get('armed') or control.get('attempt_used'):return
    if time.time()-control.get('last_revalidation',0)<300:return
-   try:enrollment(after_boot=True)
+   try:
+    if (control.get('auto_cycle',{}).get('offline') and
+        'offline_mount' in e.get('switch_fence',{}).get('idle_guard',{})):
+     from auto_rearm import revalidate_fenced
+     revalidate_fenced(sys.modules[__name__],control)
+    else:enrollment(after_boot=True)
    except Exception as exc:
     # Keep authorization and the unused budget, but no recovery may run until
     # a complete new-boot validation succeeds. Persist failures for operators.

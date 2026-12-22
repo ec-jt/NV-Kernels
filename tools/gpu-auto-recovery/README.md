@@ -520,3 +520,28 @@ bounded incident window. A DPC message alone is insufficient.
    from timer activity. Keep storage holds and existing fences in place.
 
 See [hardware validation and remaining gaps](../../SWITCHTEC-GPU-ISOLATION.md#independent-training-validation).
+
+### Boot revalidation with a changed GPU count
+
+Revalidation carries an existing unused attempt across a boot. It cannot
+authorize another attempt or release a GPU from quarantine.
+
+* With the offline-mount idle guard, a single saved GPU fence can remain in
+  effect while the controller rechecks seven survivors. The original
+  eight-GPU enrollment stays intact. The excluded link must have zero width
+  and its GPU must remain unbound with the expected driver override. A
+  returning link needs separate review. Check the recorder, PCI paths,
+  allocations, CUDA and peer results before admitting the card.
+* A Docker-only host can expand a smaller registration to eight GPUs with
+  `reviewed_expansion`. Pin the new boot ID in `boot`, the SHA-256 of the
+  original enrollment file in `previous` and the exact eight GPU records in
+  `gpus`. The original cards must keep their topology. Docker must be up,
+  with no running containers or GPU compute clients. This path rejects
+  existing fences, native jobs and storage holds.
+* For per-GPU live recovery, `switch_fence.cpu_weights_store` can pin the
+  unit, drop-ins and Python executable of the CPU-only weights server by
+  absolute path and SHA-256. The controller checks the process, command
+  line, cgroup and open devices before leaving that service running.
+
+Verify the current boot ID, active GPU UUIDs, controller state and unused
+attempt after a restart. An active timer alone does not establish readiness.

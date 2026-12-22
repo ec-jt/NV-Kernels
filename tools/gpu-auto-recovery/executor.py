@@ -30,6 +30,32 @@ def pci():
 def aer():return {str(p):read(p) for p in ROOT.glob('*/aer_*') if p.is_file()}
 def assigned(v):return v[0]>0 and v[1]>=v[0] and v[2]&0x200 and not v[2]&(0x20000000|0x10000000)
 
+def preserve_weights_store(w, unit, state):
+ """Leave only the enrolled CPU file server out of the GPU service drain."""
+ spec=w.e.get('switch_fence',{})
+ pins=spec.get('cpu_weights_store')
+ if unit!='disc-weights-store.service' or not pins or state['ActiveState']!='active':return False
+ assert spec.get('per_gpu') and spec.get('live_first') and not spec.get('idle_guard')
+ fields='FragmentPath,DropInPaths,NeedDaemonReload,MainPID,ControlGroup,User,ActiveState'
+ props=dict(s.split('=',1) for s in w.run(['systemctl','show',unit,'--property='+fields]).splitlines())
+ group='/system.slice/'+unit
+ pid=props['MainPID']
+ assert props['ActiveState']=='active' and props['NeedDaemonReload']=='no' and props['User']=='ubuntu'
+ assert props['ControlGroup']==group and pid.isdigit() and int(pid)>1
+ proc=Path('/proc')/pid
+ exe=(proc/'exe').resolve(strict=True)
+ assert exe==Path('/usr/bin/python3').resolve(strict=True) and props['FragmentPath']=='/etc/systemd/system/'+unit
+ assert {props['FragmentPath'],*props['DropInPaths'].split(),str(exe)}==set(pins)
+ for name,digest in pins.items():
+  p=Path(name)
+  assert p.resolve(strict=True)==p and p.stat().st_uid==0 and not p.stat().st_mode&0o022
+  assert hashlib.sha256(p.read_bytes()).hexdigest()==digest,'Weights server registration changed'
+ assert read(proc/'cgroup')=='0::'+group and read('/sys/fs/cgroup'+group+'/cgroup.procs').split()==[pid]
+ assert (proc/'cmdline').read_bytes().split(b'\0')==[b'/usr/bin/python3',b'-m',b'http.server',b'8088',b'--bind',b'0.0.0.0',b'--directory',b'/mnt/nvme0/weights-store',b'']
+ assert not any(os.readlink(fd).startswith(('/dev/nvidia','/dev/dri/','/dev/switchtec')) for fd in (proc/'fd').iterdir())
+ assert (proc/'exe').resolve(strict=True)==exe
+ return True
+
 class Executor:
  def __init__(self,enrollment,plan,canary=False):
   self.e=enrollment;self.plan=plan;self.canary=canary
@@ -121,6 +147,7 @@ class Executor:
    u=row['unit']
    if u.endswith(('.service','.timer','.path','.socket')) and (u.startswith(('disc-','nvidia','brigid','dcgm','snap.dcgm','lab-pcie-watch','switchtec-fleet-recorder','barfix139-')) or u in ('docker.service','docker.socket','install-p2p-kernel.service','geforce-gds-verify.service') or u in [x['unit'] for x in self.e.get('native_units',[])] or u in self.e.get('recorder_units',[])):
     result[u]=dict(x.split('=',1) for x in self.run(['systemctl','show',u,'-p','LoadState','-p','ActiveState','-p','SubState','-p','UnitFileState']).splitlines())
+    if preserve_weights_store(self,u,result[u]):del result[u]
   if self.e.get('retained_quarantine_sha256') and self.e.get('switch_fence',{}).get('per_gpu'):
    # Already protected inactive launchers stay under their original guard.
    for name in list(result):
@@ -173,6 +200,13 @@ class Executor:
    port=ROOT/item['port'];assert BDF.fullmatch(port.name)
    assert read(port/'vendor')=='0x11f8' and read(port/'device')=='0x4052'
    assert str(port.resolve())==item['path'], 'Isolation topology changed'
+   if self.e.get('resumed_fence') and item.get('gpu_uuid')==self.e['resumed_fence']['uuid']:
+    from auto_rearm import verify_boot_pin
+    assert item['gpu_uuid'] not in self.e['gpus'] and port.name not in self.e['ports']
+    assert port.name==self.e['offline'][item['gpu_uuid']]['port']
+    assert self.config_valid(port.name) and (self.reg(port.name,'02')>>4)&15==6
+    verify_boot_pin(self.e)
+    continue
    assert self.reg(port.name,'10')&0x10, 'Isolated connection is enabled'
    assert not [p for p in ROOT.iterdir() if port.resolve() in p.resolve().parents], 'Isolated connection has children'
    assert item['gpu_uuid'] not in self.e.get('gpus',{}), 'Isolated GPU was admitted'
