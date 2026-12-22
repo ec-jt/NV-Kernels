@@ -100,9 +100,22 @@ Never copy a profile from another host.
 The controller checks the service process, start time, cgroup, systemd
 relationships, and exclusive ownership of both target device nodes.
 Only the matching daemon can be paused after consuming authorization.
-Verify zero references in the driver again before closure. Restart the
+This applies to confirmed configuration loss with both guards open
+and to a correlated root DPC with both guards already closed. A mixed
+guard state blocks either path. On both paths verify zero references
+on the same minors after release. For a root DPC leave the kernel's
+closure intact and repeat the check immediately before PCI removal.
+On the open path close admission only after release. Restart the
 same pinned service after the rebuild, including the error path. An
 unknown owner, a running target job or a shared loss remains a veto.
+
+For a permanent installation, include the matching `lab-pcie-watch.py`
+in the verified controller manifest and set the generator profile's
+optional `recorder_sha256` to the digest of that file. This selects and
+verifies the recorder on the same host, kernel and boot marker as the
+controller. Its pre-start check never loads the branch guard. Verify both
+effective service commands after daemon reload, the recorder heartbeat,
+the first successful controller tick and the next-boot module paths.
 
 SISC independently replays the boot's kernel log and stores its own
 reboot request. Successful GPU recovery alone cannot clear those SISC

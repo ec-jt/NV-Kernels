@@ -421,9 +421,65 @@ class ReconstructionTests(unittest.TestCase):
     def test_partial_config_loss_never_retries_or_persists(self):
         self.run_closed_branch('partial')
 
-    def run_closed_branch(self, returning, preclosed=False):
+    def root_persistence(self):
+        self.root_loss()
+        branch.BRANCH_GUARD.with_name('close_for_resize').touch()
+        for b in self.w.plan['quarantine_gpu_bdfs']:
+            self.rows[b] = (self.rows[b][0], 3, 4, 2)
+        profile = patch('branch_persistence.PROFILE', branch.BRANCH_GUARD)
+        profile.start()
+        self.addCleanup(profile.stop)
+
+    def test_root_dpc_unknown_or_changed_persistence_holder(self):
+        self.root_persistence()
+        with patch('branch_persistence.pause') as stop:
+            for cases in ([ValueError('busy')], [dict(pid='1'), dict(pid='2')]):
+                self.w.r.pop('persistence_owner', None)
+                with patch('branch_persistence.sole_holder', side_effect=cases), \
+                     self.assertRaises(branch.BranchPending):
+                    branch.recover(self.w, Mock(), self.fail, self.file)
+            stop.assert_not_called()
+        self.assertFalse(self.operations)
+
+    def test_root_dpc_mixed_guards_never_release(self):
+        self.root_persistence()
+        b = self.w.plan['quarantine_gpu_bdfs'][0]
+        self.rows[b] = (self.rows[b][0], 3, 4, 0)
+        with patch('branch_persistence.sole_holder') as inspect, \
+             self.assertRaisesRegex(ValueError, 'matching guards'):
+            branch.recover(self.w, Mock(), self.fail, self.file)
+        inspect.assert_not_called()
+
+    def test_root_dpc_residual_users_or_changed_minor(self):
+        self.root_persistence()
+        def pause(w, rows):
+            w.r['persistence_stop_requested'] = True
+            for b, row in rows.items():
+                self.rows[b] = (row[0] + delta, 3, refs, 2)
+        for delta, refs, error in [(0, 1, branch.BranchPending), (1, 0, ValueError)]:
+            with patch('branch_persistence.sole_holder', return_value=dict(pid='1')), \
+                 patch('branch_persistence.pause', side_effect=pause), \
+                 patch('branch_persistence.resume') as resume, self.assertRaises(error):
+                branch.recover(self.w, Mock(), Mock(), self.file)
+            resume.assert_called_once_with(self.w)
+        self.assertFalse(self.operations)
+
+    def test_root_dpc_persistence_released_and_restored(self):
+        self.run_closed_branch('both', preclosed=True, persistence=True)
+
+    def test_root_dpc_persistence_restored_on_partial_return(self):
+        self.run_closed_branch('partial', preclosed=True, persistence=True)
+
+    def run_closed_branch(self, returning, preclosed=False, persistence=False):
         self.returning = returning
-        if preclosed:
+        if persistence:
+            self.root_persistence()
+            for name, kw in [('sole_holder', dict(return_value=dict(pid='999999999', profile='ok'))),
+                             ('pinned', dict(return_value='ok')), ('time.sleep', {})]:
+                mock = patch('branch_persistence.' + name, **kw)
+                mock.start()
+                self.addCleanup(mock.stop)
+        elif preclosed:
             self.root_loss()
         else:
             guard = self.reset_tree()
@@ -431,6 +487,17 @@ class ReconstructionTests(unittest.TestCase):
         self.w.r['survivors'] = self.full
         def close(args, timeout):
             if args == ['udevadm', 'settle', '--timeout=30']:
+                return
+            if persistence and args[0] == 'systemctl':
+                self.assertEqual(args[2], 'nvidia-persistenced.service')
+                if args[1] == 'stop':
+                    self.operations.append('stop')
+                    for b in p['quarantine_gpu_bdfs']:
+                        self.rows[b] = (self.rows[b][0], 3, 0, 2)
+                elif args[1] == 'start':
+                    self.operations.append('start')
+                else:
+                    return {'show': 'inactive', 'is-active': 'active'}[args[1]]
                 return
             self.assertFalse(preclosed)
             self.assertEqual(args[-2:], [str(guard), p['upstream']])
@@ -456,8 +523,10 @@ class ReconstructionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'did not return'):
                     sf.execute(self.w, Mock(), spend, self.file)
             persist.assert_not_called()
-        self.assertEqual(self.operations, ([] if preclosed else ['close']) +
-                         ['remove', 'remove', 'reset_subordinate', 'rescan'])
+        self.assertEqual(self.operations, (['stop'] if persistence else []) +
+                         ([] if preclosed else ['close']) +
+                         ['remove', 'remove', 'reset_subordinate', 'rescan'] +
+                         (['start'] if persistence else []))
         spend.assert_called_once()
         self.w.capture_and_drain.assert_not_called()
         self.w.unload_driver.assert_not_called()

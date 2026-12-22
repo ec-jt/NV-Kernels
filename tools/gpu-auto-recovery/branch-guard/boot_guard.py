@@ -54,6 +54,8 @@ def validate(profile):
             'Unexpected generator path')
     require(re.fullmatch(r'[0-9a-f]{64}', profile['manifest']) and
             re.fullmatch(r'[0-9a-f]{40}', profile['build_id']), 'Invalid build pin')
+    if 'recorder_sha256' in profile:
+        require(re.fullmatch(r'[0-9a-f]{64}', profile['recorder_sha256']), 'Invalid recorder pin')
 
 
 def generate(profile, early):
@@ -74,6 +76,25 @@ ExecStart=/usr/bin/python3 -EsB {profile['package']}/controller.py tick
 """
     with dest.open('x') as stream:
         stream.write(body)
+    if 'recorder_sha256' in profile:
+        watch = early / 'lab-pcie-watch.service.d'
+        watch.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with (watch / dest.name).open('x') as stream:
+            stream.write(f"""[Unit]
+RequiresMountsFor={profile['package']}
+[Service]
+ExecStartPre=/usr/bin/python3 -IB {profile['generator']} --recorder
+ExecStart=
+ExecStart=/usr/bin/python3 -EsB {profile['package']}/lab-pcie-watch.py
+""")
+
+
+def verify_recorder(profile):
+    # The recorder starts independently, before the first recovery tick.
+    require(selected(profile), 'Wrong boot or machine')
+    validate(profile)
+    require(digest(Path(profile['package']) / 'lab-pcie-watch.py') == profile['recorder_sha256'],
+            'Recorder changed')
 
 
 def verify_module(profile):
@@ -128,6 +149,8 @@ def render(profile, source):
 if __name__ == '__main__' and PROFILE is not None:
     if sys.argv[1:] == ['--ensure']:
         ensure(PROFILE)
+    elif sys.argv[1:] == ['--recorder']:
+        verify_recorder(PROFILE)
     else:
         require(len(sys.argv) == 4, 'Expected normal, early and late generator directories')
         os.umask(0o022)

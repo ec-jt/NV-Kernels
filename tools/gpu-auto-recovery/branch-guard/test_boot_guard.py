@@ -80,6 +80,23 @@ class BootGuard(unittest.TestCase):
         self.assertNotIn('boot-gate', body)
         self.call.assert_not_called()
 
+    def test_pinned_recorder(self):
+        script = self.bundle / 'lab-pcie-watch.py'
+        script.write_bytes(b'watch')
+        profile = dict(self.profile, recorder_sha256=h(b'watch'))
+        bg.generate(profile, self.root)
+        body = next(self.root.glob('lab-pcie-watch.service.d/*.conf')).read_text()
+        self.assertIn(profile['generator'] + ' --recorder', body)
+        self.assertIn(str(script), body)
+        bg.verify_recorder(profile)
+        script.write_bytes(b'changed')
+        with self.assertRaisesRegex(RuntimeError, 'Recorder changed'):
+            bg.verify_recorder(profile)
+        self.selected.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'Wrong boot'):
+            bg.verify_recorder(profile)
+        self.call.assert_not_called()
+
     def test_rescue_boot(self):
         self.selected.return_value = False
         bg.generate(self.profile, self.root)

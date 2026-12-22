@@ -29,7 +29,11 @@ def pinned(w):
     return sf.digest(PROFILE)
 
 
-def owner(w, rows):
+def sole_holder(w, rows):
+    """Read-only process evidence. This cannot authorize a reset or a stop."""
+    targets = w.plan['quarantine_gpu_bdfs']
+    require(len(targets) == len(set(targets)) == 2 and
+            len({rows[b][0] for b in targets}) == 2, 'Ambiguous persistence devices')
     stamp = pinned(w)
     fields = ['MainPID', 'ActiveState', 'ControlGroup', 'FragmentPath', *VETO]
     info = dict(line.split('=', 1) for line in w.run(
@@ -44,17 +48,40 @@ def owner(w, rows):
             read(Path('/sys/fs/cgroup' + GROUP) / 'cgroup.procs').split() == [pid],
             'Unexpected persistence process')
     start = read(proc / 'stat').rsplit(')', 1)[1].split()[19]
-    for b in w.plan['quarantine_gpu_bdfs']:
-        minor, state, users, guard = rows[b]
-        require(state == 3 and users > 0 and guard == 0 and
+    for b in targets:
+        minor, _, users, _ = rows[b]
+        require(users > 0 and
                 w.run(['fuser', '/dev/nvidia' + str(minor)], 12).split() == [pid],
                 'An application or unknown owner still holds a target')
-    return dict(pid=pid, start=start, profile=stamp)
+    require(read(proc / 'stat').rsplit(')', 1)[1].split()[19] == start and
+            w.run(['systemctl', 'show', UNIT, '-p', 'MainPID', '--value'], 10) == pid,
+            'Persistence process changed during ownership check')
+    return dict(pid=pid, start=start, profile=stamp,
+                minors={b: rows[b][0] for b in targets})
+
+
+def owner(w, rows):
+    p = w.plan
+    guard = {sf.CONFIG_LOSS: 0, sf.ROOT_CONFIG_LOSS: 2}.get(p.get('evidence'))
+    require(guard is not None and p == sf.expected_branch(w.e, p) and
+            all(rows[b][1] == 3 and rows[b][3] == guard for b in p['quarantine_gpu_bdfs']),
+            'Independent losses with matching guards required')
+    return sole_holder(w, rows)
 
 
 def pause(w, rows):
     proof = w.r['persistence_owner']
     require(owner(w, rows) == proof, 'Persistence ownership changed')
+    _stop_verified(w, rows)
+
+
+def _stop_verified(w, rows):
+    from branch_recovery import witness
+    proof = w.r['persistence_owner']
+    current = witness()
+    require(all(current[b] == rows[b] for b in w.plan['quarantine_gpu_bdfs']),
+            'Target state changed before stopping persistence')
+    require(sole_holder(w, current) == proof, 'Persistence ownership changed before stop')
     w.identity()
     w.r['persistence_stop_requested'] = True
     w.save()

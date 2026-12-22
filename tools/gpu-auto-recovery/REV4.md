@@ -131,10 +131,14 @@ from enrollment. It rejects other faults and incomplete records.
 Before consuming authorization and again before removal, require inactive
 hardware DPC at the root, both uplinks at Gen4 ×16, disabled switch decoding,
 zero upstream bus numbers, inaccessible ports and endpoints, and both
-driver rows independently lost with no users and closed guards. Do not
-close the guards again. The branch alone gets one reset and rescan with
-the shared driver resident. This path has no job drain, persistence stop,
-window resize, new persistent fence, retry or reboot fallback. An incomplete
+driver rows independently lost with closed guards. Before authorization
+the only permitted holder is the [opted-in persistence daemon](branch-guard/README.md#optional-persistence-release)
+alone on both GPUs. Recheck its identity before stopping it and verify
+both original minors at zero users before removal. Never close the guards
+again. The branch alone gets one reset and rescan with the shared driver
+resident. Restore persistence even if the branch fails to return. This
+path has no job drain, window resize, persistent fence, retry or reboot
+fallback. An incomplete
 return requires review. Check ongoing survivor workloads throughout and
 validate all eight before rearm. A simulation does not establish live
 workload continuity or correct the initiating hardware fault.
