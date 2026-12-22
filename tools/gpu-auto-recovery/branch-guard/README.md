@@ -99,6 +99,9 @@ Never copy a profile from another host.
 
 The controller checks the service process, start time, cgroup, systemd
 relationships, and exclusive ownership of both target device nodes.
+The system bus must explicitly report an empty `ExecStop` command array.
+An omitted property from `systemctl show` is insufficient. The service
+manager must also report that no unit reload is pending.
 Only the matching daemon can be paused after consuming authorization.
 This applies to confirmed configuration loss with both guards open
 and to a correlated root DPC with both guards already closed. A mixed

@@ -14,7 +14,18 @@ GROUP = '/system.slice/' + UNIT
 FILES = {str(BINARY), '/etc/systemd/system/' + UNIT,
          '/usr/local/sbin/nvidia-gpu-setup.sh', '/usr/bin/nvidia-modprobe', '/usr/bin/nvidia-smi'}
 VETO = ('PartOf', 'ConsistsOf', 'BoundBy', 'RequiredBy', 'PropagatesStopTo',
-        'TriggeredBy', 'DropInPaths', 'ExecStop')
+        'TriggeredBy', 'DropInPaths')
+
+
+def verify_stop(w):
+    # systemctl show can omit an empty command array even with --all.
+    # Require positive evidence from the loaded service on the system bus.
+    prop = json.loads(w.run([
+        'busctl', '--system', '--json=short', 'get-property', 'org.freedesktop.systemd1',
+        '/org/freedesktop/systemd1/unit/nvidia_2dpersistenced_2eservice',
+        'org.freedesktop.systemd1.Service', 'ExecStop'], 10))
+    require(prop == {'type': 'a(sasbttttuii)', 'data': []},
+            'Unexpected or unreadable persistence stop command')
 
 
 def pinned(w):
@@ -35,13 +46,15 @@ def sole_holder(w, rows):
     require(len(targets) == len(set(targets)) == 2 and
             len({rows[b][0] for b in targets}) == 2, 'Ambiguous persistence devices')
     stamp = pinned(w)
-    fields = ['MainPID', 'ActiveState', 'ControlGroup', 'FragmentPath', *VETO]
+    fields = ['MainPID', 'ActiveState', 'ControlGroup', 'FragmentPath', 'NeedDaemonReload', *VETO]
     info = dict(line.split('=', 1) for line in w.run(
         ['systemctl', 'show', UNIT, '--property=' + ','.join(fields)], 15).splitlines())
     pid = info['MainPID']
     require(info['ActiveState'] == 'active' and pid.isdigit() and int(pid) > 1
             and info['ControlGroup'] == GROUP and info['FragmentPath'] == '/etc/systemd/system/' + UNIT
-            and all(info[key] == '' for key in VETO), 'Unexpected persistence service dependencies')
+            and info['NeedDaemonReload'] == 'no' and all(info[key] == '' for key in VETO),
+            'Unexpected persistence service dependencies')
+    verify_stop(w)
     proc = Path('/proc') / pid
     require((proc / 'exe').resolve(strict=True) == BINARY and
             sf.digest(proc / 'exe') == sf.digest(BINARY) and

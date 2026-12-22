@@ -14,6 +14,20 @@ import test_live_switch as fixtures
 
 
 class WitnessTests(unittest.TestCase):
+    def test_persistence_requires_explicit_empty_stop_array(self):
+        from branch_persistence import verify_stop
+        w = Mock()
+        w.run.return_value = '{"type":"a(sasbttttuii)","data":[]}'
+        verify_stop(w)
+        cmd = w.run.call_args[0][0]
+        self.assertEqual(cmd[0], 'busctl')
+        self.assertEqual(cmd[-1], 'ExecStop')
+        for result in ('', '{}', '{"type":"as","data":[]}',
+                       '{"type":"a(sasbttttuii)","data":[["/bin/true"]]}'):
+            w.run.return_value = result
+            with self.assertRaises(ValueError):
+                verify_stop(w)
+
     def test_enrollment_requires_original_gpu_and_audio_profile(self):
         from test_resources import resources
         bdf, audio = '0000:04:00.0', '0000:04:00.1'
