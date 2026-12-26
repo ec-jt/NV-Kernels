@@ -15,6 +15,7 @@ import sys
 PROFILE = None
 MODULE = Path('/sys/module/lab_branch_guard')
 HOST_CONFIG = Path('/etc/lab-gpu-recover/host.json')
+SYSTEM_UNITS = Path('/etc/systemd/system')
 UNIT = 'lab-gpu-recover.service'
 PARAMETERS = {'close_branch', 'close_for_resize', 'ack_empty', 'finish_resize'}
 
@@ -56,12 +57,92 @@ def validate(profile):
             re.fullmatch(r'[0-9a-f]{40}', profile['build_id']), 'Invalid build pin')
     if 'recorder_sha256' in profile:
         require(re.fullmatch(r'[0-9a-f]{64}', profile['recorder_sha256']), 'Invalid recorder pin')
+    if 'rev4_workload_marker' in profile:
+        require('targets' in profile and profile.get('scoped_parkd') is True and
+                re.fullmatch(r'lab\.rev4_eight=[0-9]+-[a-f0-9]+', profile['rev4_workload_marker']) and
+                re.fullmatch(r'lab\.rev5=[a-z0-9-]+', profile['marker']),
+                'Invalid workload profile migration')
 
 
-def generate(profile, early):
+def workload_conditions(profile, early):
+    """Shadow only the reviewed rev4-only conditions for this selected boot."""
+    name = '99-rev4-profile.conf'
+    previous = profile['rev4_workload_marker']
+    body = ('[Unit]\nConditionKernelCommandLine=' + previous +
+            '\nConditionPathExists=!/var/lib/lab-gpu-recover/HOLD\n')
+    paths = [Path(unit + '.d') / name for unit in
+             ('docker.socket', 'docker.service', 'sisc-node.service')]
+    for path in paths:
+        original = SYSTEM_UNITS / path
+        checked(original)
+        require(original.read_bytes() == body.encode(), 'Changed unit conditions on ' + str(path))
+    for path in paths:
+        dest = early / path
+        dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with dest.open('x') as stream:
+            stream.write(body.replace(previous, profile['marker']))
+
+
+def runtime(profile, early, run):
+    """Bind the reviewed controller, including boot-gate, before udev loads UVM."""
+    targets = profile['targets']
+    require(len(targets) == 8 and targets == sorted(set(targets)) and all(
+        re.fullmatch(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+                     r'@0000:[0-9a-f]{2}:00\.0/0000:[0-9a-f]{2}:0[01]\.0', t)
+        for t in targets), 'Invalid runtime identities')
+    require(all(len(set(column)) == 8 for column in zip(
+        *(re.split(r'[@/]', row) for row in targets))), 'Repeated runtime identity')
+    directory = run / 'modprobe.d'
+    directory.mkdir(mode=0o755, exist_ok=True)
+    options = directory / '97-lab-runtime-ports.conf'
+    body = 'options nvidia_uvm uvm_lab_loss_target=' + ','.join(targets) + '\n'
+    try:
+        with options.open('x') as f:
+            f.write(body)
+    except FileExistsError:
+        require(not options.is_symlink() and options.read_text() == body,
+                'UVM selectors already differ on this boot')
+    for unit, action in [(UNIT, 'tick'), ('lab-gpu-recover-boot.service', 'boot-gate')]:
+        out = early / (unit + '.d')
+        out.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with (out / 'zzzz-runtime-ports.conf').open('x') as f:
+            f.write(f"""[Unit]
+RequiresMountsFor={profile['package']}
+[Service]
+BindReadOnlyPaths={profile['deployment']}:{HOST_CONFIG}
+ExecStartPre=/usr/bin/cmp -s {profile['deployment']} {HOST_CONFIG}
+ExecStart=
+ExecStart=/usr/bin/python3 -EsB {profile['package']}/controller.py {action}
+""")
+    if profile.get('skip_port24_gate'):
+        out = early / 'sisc-gpu-fence.service.d'
+        out.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with (out / 'zzzz-no-port24.conf').open('x') as f:
+            f.write(f"[Unit]\nConditionKernelCommandLine=!{profile['marker']}\n")
+    if profile.get('scoped_parkd'):
+        mount = 'mnt-nvme0-sisc-fastswitch-caller-parkd.mount'
+        with (early / mount).open('x') as f:
+            f.write(f"""[Unit]
+Description=Per-GPU SISC parking daemon
+RequiresMountsFor={profile['package']} /mnt/nvme0
+Before=sisc-node.service
+[Mount]
+What={profile['package']}/parkd
+Where=/mnt/nvme0/sisc/fastswitch/caller/parkd
+Type=none
+Options=bind,ro
+""")
+        needs = early / 'sisc-node.service.requires'
+        needs.mkdir(mode=0o755, exist_ok=True)
+        (needs / mount).symlink_to('../' + mount)
+
+
+def generate(profile, early, run=Path('/run')):
     if not selected(profile):
         return
     validate(profile)
+    if 'targets' in profile:
+        runtime(profile, early, run)
     out = early / (UNIT + '.d')
     out.mkdir(mode=0o755, parents=True, exist_ok=True)
     dest = out / 'zzzzz-switch-window.conf'
@@ -87,6 +168,8 @@ ExecStartPre=/usr/bin/python3 -IB {profile['generator']} --recorder
 ExecStart=
 ExecStart=/usr/bin/python3 -EsB {profile['package']}/lab-pcie-watch.py
 """)
+    if 'rev4_workload_marker' in profile:
+        workload_conditions(profile, early)
 
 
 def verify_recorder(profile):

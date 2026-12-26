@@ -44,7 +44,15 @@ def verify_profile(devices, bdf):
 
 
 def selected(w):
-    port = w.e['switch_fence'].get('reversible_port')
+    spec = w.e['switch_fence']
+    runtime = spec.get('runtime_ports') is True
+    if runtime:
+        require(w.plan['action'] == 'recover_gpu' and len(w.plan['ports']) == 1
+                and not spec.get('reversible_port'), 'Expected one runtime port')
+        port = w.plan['ports'][0]
+        require(port in spec['guarded_ports'], 'Unprotected runtime port')
+    else:
+        port = spec.get('reversible_port')
     if not port or port not in w.plan['ports']:
         return None
     require(port in w.e['ports'], 'Missing enrolled reversible port')
@@ -52,7 +60,8 @@ def selected(w):
     g = w.e['gpus'][u]
     require(sf.per_gpu(w.e) and w.e['switch_fence'].get('auto_rearm') is True
             and u in w.plan['quarantine_gpu_uuids'] and u not in w.e.get('offline', {})
-            and g['port'] == port and g['width'] == 16 and sf.BDF.fullmatch(port)
+            and g['port'] == port and g['width'] in ((4, 8, 16) if runtime else (16,))
+            and sf.BDF.fullmatch(port)
             and g['bdf'].endswith(':00.0'), 'Unregistered reversible target')
     return u
 
@@ -68,12 +77,20 @@ def keep_driver(w):
 
 
 def control(w, u):
-    require(selected(w) == u and w.r.get('drain_started'), 'Missing recovery owner')
+    runtime = w.e['switch_fence'].get('runtime_ports') is True
+    if runtime:
+        require(selected(w) == u and w.r.get('endpoint_scope') == [u]
+                and w.r.get('driver_preserved'), 'Missing endpoint owner')
+    else:
+        require(selected(w) == u and w.r.get('drain_started'), 'Missing recovery owner')
     g = w.e['gpus'][u]
     port = g['port']
     path = ROOT / port
     flags = read('/proc/cmdline').split()
     for key in ('lab_gpu_isolate=', 'lab_gpu_reversible=', 'lab_switchtec_dpc='):
+        if runtime:
+            require(not any(f.startswith(key) for f in flags), 'Unexpected boot selector')
+            continue
         if key == 'lab_switchtec_dpc=' and 'guarded_ports' in w.e['switch_fence']:
             ports = w.e['switch_fence']['guarded_ports']
             require(port in ports and [f for f in flags if f.startswith(key)] ==
@@ -137,7 +154,8 @@ def release_once(w, u, loaded):
         return False
     w.run(['udevadm', 'settle', '--timeout=30'], 35)
     require(read(ctl) == 'released' and children(port) == {b, audio}
-            and read(ROOT / port / 'current_link_width') == '16', 'Incomplete release')
+            and int(read(ROOT / port / 'current_link_width')) >= g.get('width', 16),
+            'Incomplete release')
     for name, device in ((b, model), (audio, sound)):
         path = ROOT / name
         row = w.e['pci'][name]
@@ -250,7 +268,7 @@ def recover_endpoint(w, enrollment, *, continuity=None):
     if continuity:
         continuity.prove(w, expected)
     w.validate(Path(__file__).with_name('roundtrip.py').read_text(), expected=expected,
-               **({'independent': u} if continuity else {}))
+               **({'independent': u} if continuity and not w.r.get('endpoint_scope') else {}))
     live.checked_tree(w)
     w.validate_isolations()
     if failed:

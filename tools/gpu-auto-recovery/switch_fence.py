@@ -338,6 +338,62 @@ def config_loss_capture(e, p, incident, xid_events):
                         for b in p['ports'] + p['quarantine_gpu_bdfs']))
 
 
+def sampled_surprise_down(e, incident, uuid, now):
+    """A sampler can capture SDES before the journal or heavy NVML poll.
+
+    Prove the transition from the two adjacent samples and the independent
+    RM/PCI witness. Never promote a steady-state missing link or an RxErr.
+    Live identity, closed admission and exclusive ownership are checked again
+    by endpoint_recovery before consuming the attempt.
+    """
+    if e['switch_fence'].get('runtime_ports') is not True:
+        return False
+    from branch_recovery import domains, healthy
+    try:
+        gpu = e['gpus'][uuid]
+        b, port = gpu['bdf'], gpu['port']
+        if port not in e['switch_fence']['guarded_ports']:
+            return False
+        stamp = incident['captured_at']
+        old, new = incident['before'][-2:]
+        if not (old['boot'] == new['boot'] == e['boot'] and
+                max(e['armed_at'], stamp - 45) <= old['time'] < new['time'] <= stamp <= now
+                and stamp - new['time'] <= 5 and now - new['time'] <= 180 and
+                int(old['pci'][port]['current_link_width']) == gpu['width'] > 0 and
+                int(new['pci'][port]['current_link_width']) == 0):
+            return False
+        previous, current = (domains(sample['loss_domains']) for sample in (old, new))
+        if not (set(previous) == set(current) == {v['bdf'] for v in e['gpus'].values()}
+                and all(healthy(row) and row[0] == current[key][0]
+                        for key, row in previous.items())
+                and current[b][1::2] == (3, 2)
+                and all(healthy(row) for key, row in current.items() if key != b)):
+            return False
+        sdes = down = 0
+        for event in incident['trigger']:
+            if not event.get('severe'):
+                continue
+            if event['boot'] != e['boot'] or not new['time'] <= event['time'] <= stamp:
+                return False
+            addr = event['bdf']
+            if event['kind'] == 'aer_increase' and addr == port:
+                if (event['file'] != 'aer_dev_fatal' or
+                        event['counter'] not in ('SDES', 'TOTAL_ERR_FATAL') or
+                        event['after'] - event['before'] != 1 or event['delta'] != 1):
+                    return False
+                sdes += event['counter'] == 'SDES'
+            elif event['kind'] == 'link_width_changed' and addr == port:
+                if event['before'] != gpu['width'] or event['after'] != 0:
+                    return False
+                down += 1
+            elif not (event['kind'] == 'link_width_changed' and addr in (b, b[:-1] + '1')
+                      and event['after'] in (0, 63)):
+                return False
+        return sdes == down == 1
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return False
+
+
 def select(e, incident, now):
     """Called after policy's host, boot, heartbeat, budget and age checks."""
     def skip(reason):
@@ -461,7 +517,8 @@ def select(e, incident, now):
             return skip('Fault extends beyond the selected port')
         if fault == 'missing':
             if not (xids or sources or bdf in vanished or (uuid, fault) in reports):
-                return skip('Missing GPU without corroboration')
+                if requested or not sampled_surprise_down(e, incident, uuid, now):
+                    return skip('Missing GPU without corroboration')
         elif (uuid, fault) not in reports or any(u != uuid for u, _ in reports):
             return skip('Uncorroborated or ambiguous recovery action')
         return plan
@@ -709,6 +766,12 @@ def execute(worker, recheck, consume, enrollment):
     if 'LAB_GPU_CONTEXT_TRIAL' in os.environ:
         from continuity import recover
         return recover(worker, recheck, consume, enrollment, os.environ['LAB_GPU_CONTEXT_TRIAL'])
+    if e['switch_fence'].get('runtime_ports') is True:
+        require(plan['action'] in ('recover_gpu', 'recover_switch') and
+                e['switch_fence'].get('branch_rebuild') is True, 'No shared-driver fallback')
+        if plan['action'] == 'recover_gpu':
+            from endpoint_recovery import recover
+            return recover(worker, recheck, consume, enrollment)
     if plan['action'] == 'recover_switch' and e['switch_fence'].get('branch_rebuild') is True:
         from branch_recovery import recover
         return recover(worker, recheck, consume, enrollment)

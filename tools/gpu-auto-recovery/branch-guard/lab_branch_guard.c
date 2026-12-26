@@ -159,6 +159,79 @@ static int sizing_epoch;
 static bool acknowledged;
 static DEFINE_MUTEX(sizing_lock);
 
+/*
+ * A self-reset can restore Switchtec's hotplug-capable bit. On rev5 this
+ * used to divert both ports to pciehp and prevent runtime DPC discovery.
+ * Record only a pair already owned by the runtime guard. Never retain
+ * pointers to the old switch or ports across the remove/rescan.
+ */
+struct slot_owner {
+	char up[13];
+	char port[2][13];
+	bool valid;
+};
+
+static struct slot_owner owner;
+
+static void remember_owner(struct pci_dev *up)
+{
+	struct pci_dev *port;
+	int i = 0;
+
+	owner.valid = false;
+	list_for_each_entry(port, &up->subordinate->devices, bus_list) {
+		struct kernfs_node *control;
+
+		if (i >= ARRAY_SIZE(owner.port) || port->is_hotplug_bridge ||
+		    port->is_pciehp || port->lab_gpu_isolate ||
+		    !smp_load_acquire(&port->lab_gpu_guard))
+			return;
+		control = sysfs_get_dirent(port->dev.kobj.sd, "lab_gpu_isolation");
+		if (!control)
+			return;
+		sysfs_put(control);
+		if (strscpy(owner.port[i++], pci_name(port), sizeof(owner.port[0])) < 0)
+			return;
+	}
+	if (i == ARRAY_SIZE(owner.port) &&
+	    strscpy(owner.up, pci_name(up), sizeof(owner.up)) >= 0)
+		owner.valid = true;
+}
+
+/* Called at BUS_NOTIFY_ADD_DEVICE before the port service driver binds.
+ * Preserve power-controlled slots and reject a late event or stale epoch.
+ * This does not publish a control, arm DPC or admit either endpoint.
+ * The port driver and controller still have to pass their own checks.
+ */
+static void retain_owner(struct pci_dev *port)
+{
+	struct pci_dev *up = pci_upstream_bridge(port);
+	u32 slot, cap;
+
+	lockdep_assert_held(&sizing_lock);
+	if (!sizing_root || !owner.valid || !up || !switch_function(up) ||
+	    pci_pcie_type(up) != PCI_EXP_TYPE_UPSTREAM ||
+	    pci_upstream_bridge(up) != sizing_root ||
+	    atomic_read(&sizing_root->lab_root_epoch) != sizing_epoch ||
+	    strcmp(owner.up, pci_name(up)) ||
+	    (strcmp(owner.port[0], pci_name(port)) &&
+	     strcmp(owner.port[1], pci_name(port))) ||
+	    port->dev.driver || port->lab_gpu_isolate ||
+	    !port->is_hotplug_bridge || !port->is_pciehp ||
+	    pci_dev_is_disconnected(port) || pci_dev_is_disconnected(up) ||
+	    pci_dev_is_disconnected(sizing_root) ||
+	    !pci_find_ext_capability(port, PCI_EXT_CAP_ID_DPC) ||
+	    pcie_capability_read_dword(port, PCI_EXP_LNKCAP, &cap) ||
+	    !(cap & PCI_EXP_LNKCAP_DLLLARC) || FIELD_GET(PCI_EXP_LNKCAP_MLW, cap) != 16 ||
+	    pcie_capability_read_dword(port, PCI_EXP_SLTCAP, &slot) ||
+	    !(slot & PCI_EXP_SLTCAP_HPC) || (slot & PCI_EXP_SLTCAP_PCP))
+		return;
+
+	port->is_hotplug_bridge = 0;
+	port->is_pciehp = 0;
+	pci_info(port, "LAB|GPU-REV kept runtime ownership for switch rebuild\n");
+}
+
 static int defer_probe(struct notifier_block *nb, unsigned long event, void *data)
 {
 	struct device *dev = data;
@@ -167,6 +240,12 @@ static int defer_probe(struct notifier_block *nb, unsigned long event, void *dat
 	if (event != BUS_NOTIFY_ADD_DEVICE || !dev_is_pci(dev))
 		return NOTIFY_DONE;
 	gpu = to_pci_dev(dev);
+	if (switch_function(gpu) && pci_pcie_type(gpu) == PCI_EXP_TYPE_DOWNSTREAM) {
+		mutex_lock(&sizing_lock);
+		retain_owner(gpu);
+		mutex_unlock(&sizing_lock);
+		return NOTIFY_DONE;
+	}
 	if (gpu->vendor != PCI_VENDOR_ID_NVIDIA || gpu->devfn > 1)
 		return NOTIFY_DONE;
 	port = pci_upstream_bridge(gpu);
@@ -203,6 +282,7 @@ static int request_close(const char *value, const struct kernel_param *kp)
 			mutex_lock(&sizing_lock);
 			ret = sizing_root ? -EBUSY : close_branch(dev, &sizing_epoch);
 			if (!ret && kp->arg) {
+				remember_owner(dev);
 				sizing_root = pci_dev_get(pci_upstream_bridge(dev));
 				acknowledged = false;
 			}
@@ -309,6 +389,7 @@ static int finish_resize(const char *value, const struct kernel_param *kp)
 	    link_ready(sizing_root)) {
 		root = sizing_root;
 		sizing_root = NULL;
+		owner.valid = false;
 	}
 	mutex_unlock(&sizing_lock);
 	pci_unlock_rescan_remove();

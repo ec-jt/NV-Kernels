@@ -1,5 +1,9 @@
 # GPU recovery controller
 
+For rev5, see [runtime GPU port isolation](REV5.md). It covers boot
+topology discovery, host-specific UVM registration, targeted Gen3 links
+and promotion of a validated boot to the persistent default.
+
 Start with the [rev4m1 setup and rollback guide](REV4M1-SETUP.md) for
 the matched build, inactive staging, SISC drain, eight-port boot and
 current-boot enrollment. See the [model profiles](REV4.md#rev4m1-gpu-profiles)

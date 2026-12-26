@@ -80,6 +80,40 @@ class BootGuard(unittest.TestCase):
         self.assertNotIn('boot-gate', body)
         self.call.assert_not_called()
 
+    def test_rev4_workload_conditions(self):
+        old = 'lab.rev4_eight=118-b0caf466'
+        marker = 'lab.rev5=9fe920f683-228fe22092'
+        current = dict(self.profile, targets=[
+            f'GPU-00000000-0000-0000-0000-{i:012x}@0000:{i+2:02x}:00.0/0000:{i+1:02x}:00.0'
+            for i in range(8)], scoped_parkd=True, marker=marker, rev4_workload_marker=old)
+        units = self.root / 'system'
+        paths = [Path(unit + '.d/99-rev4-profile.conf') for unit in
+                 ('docker.socket', 'docker.service', 'sisc-node.service')]
+        text = ('[Unit]\nConditionKernelCommandLine=' + old +
+                '\nConditionPathExists=!/var/lib/lab-gpu-recover/HOLD\n')
+        for path in paths:
+            (units / path).parent.mkdir(parents=True)
+            (units / path).write_text(text)
+        with patch.object(bg, 'SYSTEM_UNITS', units):
+            early = self.root / 'early'
+            self.selected.return_value = False
+            bg.generate(current, early, self.root)
+            self.assertFalse(early.exists())
+            self.selected.return_value = True
+            bg.generate(current, early, self.root)
+            for path in paths:
+                self.assertEqual((units / path).read_text(), text)
+                self.assertEqual((early / path).read_text(), text.replace(old, marker))
+            (units / paths[-1]).write_text(text + 'ConditionPathExists=/extra\n')
+            rejected = self.root / 'rejected'
+            with self.assertRaisesRegex(RuntimeError, 'Changed unit conditions'):
+                bg.generate(current, rejected, self.root)
+            self.assertFalse(any((rejected / path).exists() for path in paths))
+            for changes in (dict(marker='lab.rev5=test\n[Unit]'), dict(scoped_parkd=False),
+                            dict(rev4_workload_marker='lab.rev4_eight=')):
+                with self.assertRaisesRegex(RuntimeError, 'migration'):
+                    bg.validate(dict(current, **changes))
+
     def test_pinned_recorder(self):
         script = self.bundle / 'lab-pcie-watch.py'
         script.write_bytes(b'watch')

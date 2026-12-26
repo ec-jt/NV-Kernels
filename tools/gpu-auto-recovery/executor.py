@@ -338,6 +338,7 @@ class Executor:
    while any(f.read_text().strip() for f in path.rglob('cgroup.procs')):
     assert time.monotonic()<deadline,'Native service workers did not stop';time.sleep(1)
  def unload_driver(self):
+  assert not self.e.get('switch_fence',{}).get('runtime_ports'), 'Shared NVIDIA teardown prohibited'
   self.identity();self.phase('driver_teardown')
   assert not any(Path('/sys/module',m).exists() for m in ['nvidia_drm','nvidia_modeset'])
   block=Path('/run/modprobe.d/98-lab-gpu-recover.conf');assert not block.exists();block.parent.mkdir(parents=True,exist_ok=True)

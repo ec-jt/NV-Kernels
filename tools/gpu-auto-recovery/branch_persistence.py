@@ -14,7 +14,25 @@ GROUP = '/system.slice/' + UNIT
 FILES = {str(BINARY), '/etc/systemd/system/' + UNIT,
          '/usr/local/sbin/nvidia-gpu-setup.sh', '/usr/bin/nvidia-modprobe', '/usr/bin/nvidia-smi'}
 VETO = ('PartOf', 'ConsistsOf', 'BoundBy', 'RequiredBy', 'PropagatesStopTo',
-        'TriggeredBy', 'DropInPaths')
+        'TriggeredBy')
+
+
+def check_dropins(w, paths):
+    if not paths:
+        return
+    # The retired port gate remains installed for the manual rescue entry.
+    # Accept exactly its enrollment-pinned ordering edges, only while skipped.
+    spec = w.e['switch_fence']
+    path = '/etc/systemd/system/nvidia-persistenced.service.d/92-port24-124.conf'
+    require(spec.get('runtime_ports') is True and paths == path and
+            spec.get('pinned_files', {}).get(path) == sf.digest(path) and
+            read(path).splitlines() == ['[Unit]', 'Requires=sisc-gpu-fence.service',
+                                        'After=sisc-gpu-fence.service'] and
+            w.run(['systemctl', 'show', 'sisc-gpu-fence.service',
+                   '-p', 'ActiveState', '--value'], 10) == 'inactive' and
+            w.run(['systemctl', 'show', 'sisc-gpu-fence.service',
+                   '-p', 'ConditionResult', '--value'], 10) == 'no',
+            'Unverified persistence drop-in or active boot fence')
 
 
 def verify_stop(w):
@@ -43,10 +61,13 @@ def pinned(w):
 def sole_holder(w, rows):
     """Read-only process evidence. This cannot authorize a reset or a stop."""
     targets = w.plan['quarantine_gpu_bdfs']
-    require(len(targets) == len(set(targets)) == 2 and
-            len({rows[b][0] for b in targets}) == 2, 'Ambiguous persistence devices')
+    single = w.plan.get('action') == 'recover_gpu' and w.e['switch_fence'].get('runtime_ports') is True
+    count = 1 if single else 2
+    require(len(targets) == len(set(targets)) == count and
+            len({rows[b][0] for b in targets}) == count, 'Ambiguous persistence devices')
     stamp = pinned(w)
-    fields = ['MainPID', 'ActiveState', 'ControlGroup', 'FragmentPath', 'NeedDaemonReload', *VETO]
+    fields = ['MainPID', 'ActiveState', 'ControlGroup', 'FragmentPath', 'NeedDaemonReload',
+              'DropInPaths', *VETO]
     info = dict(line.split('=', 1) for line in w.run(
         ['systemctl', 'show', UNIT, '--property=' + ','.join(fields)], 15).splitlines())
     pid = info['MainPID']
@@ -54,6 +75,7 @@ def sole_holder(w, rows):
             and info['ControlGroup'] == GROUP and info['FragmentPath'] == '/etc/systemd/system/' + UNIT
             and info['NeedDaemonReload'] == 'no' and all(info[key] == '' for key in VETO),
             'Unexpected persistence service dependencies')
+    check_dropins(w, info['DropInPaths'])
     verify_stop(w)
     proc = Path('/proc') / pid
     require((proc / 'exe').resolve(strict=True) == BINARY and
@@ -75,6 +97,13 @@ def sole_holder(w, rows):
 
 def owner(w, rows):
     p = w.plan
+    if p.get('action') == 'recover_gpu':
+        u, = p['quarantine_gpu_uuids']
+        require(w.e['switch_fence'].get('runtime_ports') is True and
+                p == sf.single_plan(w.e, u, 'missing') and
+                rows[w.e['gpus'][u]['bdf']][1::2] == (3, 2),
+                'Missing independent, contained endpoint loss')
+        return sole_holder(w, rows)
     guard = {sf.CONFIG_LOSS: 0, sf.ROOT_CONFIG_LOSS: 2}.get(p.get('evidence'))
     require(guard is not None and p == sf.expected_branch(w.e, p) and
             all(rows[b][1] == 3 and rows[b][3] == guard for b in p['quarantine_gpu_bdfs']),

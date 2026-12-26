@@ -27,7 +27,7 @@ def domains(text):
     return result
 
 
-def selectors(e):
+def selectors(e, *, rebuilding=()):
     spec = e['switch_fence']
     rows = {**e.get('offline', {}), **e['gpus']}
     ports = sorted(g['port'] for g in rows.values())
@@ -40,7 +40,21 @@ def selectors(e):
                 for u, g in rows.items()), 'Require one guard per enrolled position')
     targets = sorted(u + '@' + g['bdf'] + '/' + g['port'] for u, g in rows.items())
     cmd = [x for x in read('/proc/cmdline').split() if x.startswith('lab_switchtec_dpc=')]
-    require(cmd == ['lab_switchtec_dpc=' + ','.join(ports)] and targets ==
+    if spec.get('runtime_ports') is True:
+        require(not cmd and not spec.get('reversible_port') and
+                spec.get('branch_rebuild') is True and spec.get('auto_rearm') is True,
+                'Mixed runtime and boot-selected port policy')
+        for g in e['gpus'].values():
+            if g['port'] in rebuilding and not (ROOT / g['port']).exists():
+                # Removing the validated upstream also removes both controls.
+                # A reappearing bridge must provide its control immediately.
+                continue
+            # Also called during detach, when the selected control can be closed.
+            require(read(ROOT / g['port'] / 'lab_gpu_isolation') in ('released', 'isolated'),
+                    'Missing runtime isolation control')
+    else:
+        require(cmd == ['lab_switchtec_dpc=' + ','.join(ports)], 'Kernel DPC selection changed')
+    require(targets ==
             sorted(read(MODULE / 'nvidia_uvm/parameters/uvm_lab_loss_target').split(',')),
             'Kernel or UVM guard inventory changed')
 
@@ -87,6 +101,9 @@ def verify_enrollment(e):
         if 'pci' in e:
             require(pair == enrolled_pair(e['pci'], bdf), 'GPU profile changed since enrollment')
     for port in e['ports']:
+        if e['switch_fence'].get('runtime_ports') is True:
+            require(read(ROOT / port / 'lab_gpu_isolation') == 'released',
+                    'Populated port is isolated')
         with (ROOT / port / 'config').open('rb', buffering=0) as f:
             dpc_ready(f)
     if e['switch_fence'].get('branch_rebuild'):
@@ -239,7 +256,14 @@ class Continuity:
         return keep
 
     def check(self, w):
-        selectors(w.e)
+        rebuilding = ()
+        if (w.e.get('switch_fence', {}).get('runtime_ports') is True and
+                w.plan['action'] == 'recover_switch' and w.r.get('branch_driver_kept')):
+            require(w.plan == sf.expected_branch(w.e, w.plan) and
+                    w.r.get('drain_scope') == w.plan['quarantine_gpu_uuids'],
+                    'Unexpected branch removal')
+            rebuilding = w.plan['ports']
+        selectors(w.e, rebuilding=rebuilding)
         require(self.start == signature(w) and self.survivors == self.sample(w),
                 'Driver, binding or survivor process changed')
         w.check_kernel_log_window()

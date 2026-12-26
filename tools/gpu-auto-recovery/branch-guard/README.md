@@ -54,7 +54,7 @@ with live-first, per-GPU, automatic rearm and branch reconstruction enabled.
 
 The matched controller uses `close_for_resize` for a verified loss of
 switch configuration. The companion installs a PCI bus notifier which
-only defers new NVIDIA GPU and audio probes below the selected root and
+defers new NVIDIA GPU and audio probes below the selected root and
 Switchtec during this operation. The original `close_branch` interface
 remains available to earlier controllers. The new logic does not turn off
 global PCI autoprobe. Use the new companion with the new controller.
@@ -86,6 +86,35 @@ global PCI autoprobe. Use the new companion with the new controller.
    After a failed check, preserve the attempt evidence and review any
    remaining deferred probes before further maintenance. Never force a
    driver bind or repeat the reset based on a stale incident.
+
+### Runtime isolation after a switch reset
+
+A Switchtec reset can restore the Hot-Plug Capable bit on a port that
+booted without it. The native hotplug driver can then claim the returning
+port. Rev5 deliberately refuses to create `lab_gpu_isolation` on a
+hotplug-managed slot. Check the kernel messages for `pciehp` on the
+specific downstream BDFs immediately after the rescan.
+
+For `close_for_resize`, the guard now remembers the upstream address and
+both downstream addresses only if both original ports had runtime
+controls, active guard ownership and no hotplug owner. It retains no
+pointer to a removed port. During device addition, before binding, the
+guard checks that the same root object and recovery epoch are active.
+Only the matched Switchtec ports with DPC, x16 capability, link reporting
+and no slot power controller can retain their original ownership.
+The notifier changes Linux hotplug flags on those new port objects.
+Firmware and slot registers are unchanged. Other roots, power-controlled
+slots and the separate root-DPC path are unaffected.
+
+Check for `LAB|GPU-REV kept runtime ownership for switch rebuild` followed
+by a successful runtime control and native DPC registration on each
+returning port. The controller must still refuse a missing control.
+Preserve both the manifest hash and module build ID checks when deploying
+the updated companion. Run `python3 -B -m unittest discover` here and in
+the parent directory. A clean boot exercises initial discovery only.
+Confirm the rescan path on a real configuration loss by checking the
+capture, both returned UUIDs, CUDA and peer results, the same boot ID,
+unchanged survivor clients and automatic rearm.
 
 ### Optional persistence release
 
