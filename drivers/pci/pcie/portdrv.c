@@ -274,7 +274,8 @@ static bool lab_switchtec_dpc_port(struct pci_dev *dev)
 	struct pci_dev *usp, *root;
 	u32 link;
 
-	if (!IS_ENABLED(CONFIG_PCIE_DPC) || !lab_dpc_selected(pci_name(dev)))
+	if (!IS_ENABLED(CONFIG_PCIE_DPC) || lab_switchtec_dpc_invalid ||
+	    (lab_switchtec_dpc_count && !lab_dpc_selected(pci_name(dev))))
 		return false;
 
 	if (!dmi_match(DMI_SYS_VENDOR, "GIGABYTE") ||
@@ -302,6 +303,11 @@ static bool lab_switchtec_dpc_port(struct pci_dev *dev)
 	    FIELD_GET(PCI_EXP_LNKCAP_MLW, link) != 16)
 		return false;
 
+	/* Explicit selections remain restrictive. Without a list, pin only
+	 * populated, supported GPU slots on the verified lab platform.
+	 */
+	if (!lab_switchtec_dpc_count && !pci_lab_gpu_discover(dev, root))
+		return false;
 	pci_lab_gpu_arm(dev, root);
 	pci_info(dev, "LAB|DPC selected for native service under %s\n",
 		 pci_name(root));

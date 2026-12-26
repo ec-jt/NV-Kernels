@@ -12,6 +12,7 @@
 
 #if defined(CONFIG_X86_64) && defined(CONFIG_PCI_QUIRKS) && defined(CONFIG_SYSFS)
 void pci_lab_gpu_arm(struct pci_dev *port, struct pci_dev *root);
+bool pci_lab_gpu_discover(struct pci_dev *port, struct pci_dev *root);
 void pci_lab_gpu_rxerr(struct pci_dev *port);
 void pci_lab_gpu_dpc(struct pci_dev *port);
 bool pci_lab_gpu_reserve(struct pci_bus *bus);
@@ -22,6 +23,10 @@ void pci_lab_gpu_add_files(struct pci_dev *port);
 void pci_lab_gpu_del_files(struct pci_dev *port);
 #else
 static inline void pci_lab_gpu_arm(struct pci_dev *port, struct pci_dev *root) { }
+static inline bool pci_lab_gpu_discover(struct pci_dev *port, struct pci_dev *root)
+{
+	return false;
+}
 static inline void pci_lab_gpu_rxerr(struct pci_dev *port) { }
 static inline void pci_lab_gpu_dpc(struct pci_dev *port) { }
 static inline bool pci_lab_gpu_reversible(struct pci_dev *port)

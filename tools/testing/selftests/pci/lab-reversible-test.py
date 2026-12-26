@@ -28,8 +28,9 @@ def main():
     setup = (PCI / "setup-bus.c").read_text()
     header = (PCI / "lab-gpu-reversible.h").read_text()
     defs = [line for line in header.splitlines() if line.startswith("#define LAB_GPU_")]
+    defs += [line for line in source.splitlines() if line.startswith("#define LAB_GPU_RELEASE_WAIT_MS ")]
     stages = function(source, "lab_stage")
-    profiles = source[source.index("struct lab_gpu_profile {"):source.index("/* -1 unrelated")]
+    profiles = source[source.index("struct lab_gpu_profile {"):source.index("/* The PCI core has scanned")]
     assert "dev->device == profile->gpu" in stages and "dev->device == profile->audio" in stages
     assert "PCI_BRIDGE_MEM_WINDOW, profile->bar0" in stages
     assert "PCI_BRIDGE_PREF_MEM_WINDOW, profile->bar1" in stages
@@ -46,7 +47,8 @@ def main():
     assert "else if (realloc_head && pci_lab_gpu_pair(bus))" in setup
     body = [function(setup, "lab_gpu_window")] + [
         function(source, name) for name in ("lab_valid_bdf", "lab_gpu_reversible_setup",
-                                             "lab_range_ok", "lab_isolate", "lab_release")]
+                                             "lab_range_ok", "lab_isolate", "lab_release_cancelled",
+                                             "lab_wait_release_link", "lab_release")]
     harness = (HERE / "lab-reversible-test.c").read_text()
     harness = harness.replace("/* PROFILES */", profiles)
     with tempfile.TemporaryDirectory() as d:

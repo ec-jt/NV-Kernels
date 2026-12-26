@@ -40,8 +40,12 @@ struct pci_dev { int vendor,device,devfn,dpc_cap; int type; struct pci_dev *port
  bool lab_gpu_guard; int lab_parent_epoch,lab_root_epoch,lab_dpc_closed; s64 lab_pause_until; };
 static s64 now;
 #define ktime_get_ns() now
+static int controls;
+#define lab_binding_for(p) ((p)->port != NULL)
+#define lab_create_control(p) ((void)++controls)
 """
-test += body[body.index('void pci_lab_gpu_arm('):body.index('EXPORT_SYMBOL_GPL(pci_lab_gpu_fault_state)')]
+test += body[body.index('void pci_lab_gpu_arm('):body.index('/* The PCI core has scanned')]
+test += body[body.index('int pci_lab_gpu_fault_state('):body.index('EXPORT_SYMBOL_GPL(pci_lab_gpu_fault_state)')]
 test += r"""
 int main(void) {
  const int models[] = {0x2b85, 0x2c05, 0x2684};
@@ -63,8 +67,10 @@ int main(void) {
  pci_lab_gpu_rxerr(&port[1]); now+=25123000; pci_lab_gpu_dpc(&root[0]);
  for (int i=0;i<8;i++) assert(pci_lab_gpu_fault_state(&gpu[i])==(i<2 ? 2:0));
  pci_lab_gpu_arm(&port[1],&root[0]); assert(pci_lab_gpu_fault_state(&gpu[1])==2);
+ assert(controls==8);
  fresh=(struct pci_dev){.dpc_cap=1,.port=&up[0]};
  pci_lab_gpu_arm(&fresh,&root[0]);
+ assert(controls==9);
  x=gpu[1]; x.port=&fresh; assert(!pci_lab_gpu_fault_state(&x));
  assert(pci_lab_gpu_fault_state(&gpu[1])==2);
  pci_lab_gpu_dpc(&port[5]); pci_lab_gpu_rxerr(&port[5]); now+=1000000000;

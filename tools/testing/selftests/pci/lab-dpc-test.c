@@ -69,6 +69,12 @@ static bool pci_lab_gpu_reversible(struct pci_dev *dev)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define hex_to_bin(c) (strchr("0123456789abcdefABCDEF", (c)) ? 0 : -1)
 #define pci_lab_gpu_arm(dev, root) ((void)0)
+static bool discovered;
+static bool pci_lab_gpu_discover(struct pci_dev *dev, struct pci_dev *root)
+{
+	assert(dev && dev->parent && dev->parent->parent == root);
+	return discovered;
+}
 /* SELECTOR */
 
 static int select_services(struct pci_dev *dev, int services)
@@ -100,6 +106,11 @@ int main(void)
 	unsigned int i;
 
 	assert(select_services(&port, 0) == 0);
+	discovered = true;
+	assert(select_services(&port, 0) == 8);
+	REJECT(port.native, false);
+	REJECT(root.native, false);
+	discovered = false;
 	assert(select_services(&root, 2) == 10);
 	pcie_ports_dpc_native = true;
 	assert(select_services(&port, 0) == 8);
