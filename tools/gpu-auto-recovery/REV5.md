@@ -308,3 +308,41 @@ an upstream trial's private mount namespace. Verify the live process
 path, fresh heartbeat, same boot, journal drop count and the next
 controller tick. A runtime-only override must be packaged separately
 for the next boot.
+
+### Boot persistence on the original rev5 image
+
+The release wait and the recorder evidence window are independent.
+The kernel waits up to five seconds for a link during a guarded release.
+Recorder 1.5 reconciles late Xids from the same incident before the
+controller evaluates it. Neither change provides a slot power cycle.
+
+The three cold-start deployments use the original rev5 boot image
+and a pinned livepatch. The boot service and its verifier are in
+`rev5-wait5/`. The module was built using the kernel livepatch tools
+with `--no-replace` against the exact original tree and configuration.
+The module binary is a separate build artifact. The hashes in the
+verifier identify that deployment only. New images containing
+`LAB_GPU_RELEASE_WAIT_MS 5000` in the built-in driver need no livepatch.
+
+* On the matching image the root-only directory
+  `/var/lib/lab-rev5-wait5/` contains the verifier and the verified
+  `lab_gpu_wait24.ko`. The service runs at each selected boot before the
+  recovery timer. It checks the image, running kernel notes and module,
+  refuses competing livepatches, and checks the single patched function
+  and completed transition. It never forces a transition.
+* Ordering alone does not block the original recovery service if the
+  patch fails. Check that `lab-gpu-wait5.service` is active and rerun
+  the verifier before declaring the longer wait available. The original
+  image by itself still has the shorter wait.
+* Servers 147 and 148 pin the recorder in their controller packages.
+  Server 124 has separate storage-gated and SISC profiles. A persistent
+  `lab-pcie-watch.service` override selects the same verified recorder
+  under both profiles. It adds a digest check using `--recorder` and
+  keeps the existing pre-start checks. Its storage hold stays in force.
+* After a cold start compare all eight UUIDs, PCI addresses and parent
+  ports with inventory. Check runtime isolation, negotiated width and
+  DPC protection. Run a CUDA round trip on each GPU and peer copies in
+  both directions on all four sibling pairs. Check the fresh recorder
+  heartbeat, SISC card blocks, registration, recovery timer, unused
+  attempt and a successful controller tick. A cold start cannot prove
+  automatic recovery from a spontaneous link loss.

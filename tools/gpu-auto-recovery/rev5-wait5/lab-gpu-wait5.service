@@ -1,0 +1,11 @@
+[Unit]
+Description=Checked rev5 GPU release wait (5 seconds)
+ConditionKernelCommandLine=lab.rev5=9fe920f683-228fe22092
+After=local-fs.target
+Before=lab-gpu-recover.service lab-gpu-recover.timer
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /var/lib/lab-rev5-wait5/wait5-start.py
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
