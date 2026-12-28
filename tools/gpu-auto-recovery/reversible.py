@@ -129,6 +129,26 @@ def empty(w, port):
             and bool(w.reg(port, '10') & 0x10))
 
 
+def release_command(w, u, ctl):
+    """Use only the width pinned while this endpoint was healthy."""
+    if w.e['switch_fence'].get('runtime_ports') is not True:
+        return 'release', None
+    g = w.e['gpus'][u]
+    port = w.e['ports'][g['port']]
+    width = g['width']
+    require(port['gpu_uuid'] == u and type(width) is int and width in (4, 8, 16)
+            and type(port.get('baseline_link_width')) is int
+            and width == port['baseline_link_width'], 'Conflicting GPU and port width enrollment')
+    try:
+        boot = ctl.with_name('lab_gpu_boot_width').read_text().strip()
+    except FileNotFoundError:
+        # Older kernels only understand plain release. Never probe by writing
+        # a new command and then retrying an ambiguous error.
+        return 'release', None
+    require(boot in ('4', '8', '16'), 'Invalid kernel boot width')
+    return ('release' if int(boot) == width else f'release x{width}'), int(boot)
+
+
 def release_once(w, u, loaded):
     from gpu_recovery import children
     g = w.e['gpus'][u]
@@ -138,10 +158,12 @@ def release_once(w, u, loaded):
     ctl = control(w, u)
     require(not w.r.get('release_attempt') and read(ctl) == 'isolated' and empty(w, port),
             'Retry spent or gate not closed')
-    w.r['release_attempt'] = dict(uuid=u, port=port, driver_kept=loaded)
+    command, boot_width = release_command(w, u, ctl)
+    w.r['release_attempt'] = dict(uuid=u, port=port, driver_kept=loaded,
+                                  boot_width=boot_width, enrolled_width=g['width'], command=command)
     w.phase('releasing_isolated_gpu')
     try:
-        write(w, ctl, 'release')
+        write(w, ctl, command)
     except RuntimeError:
         last = w.r['commands'][-1]
         # Only a synchronous kernel refusal with proven rollback can be fenced.
@@ -153,9 +175,10 @@ def release_once(w, u, loaded):
         w.save()
         return False
     w.run(['udevadm', 'settle', '--timeout=30'], 35)
+    negotiated = int(read(ROOT / port / 'current_link_width'))
+    w.r['release_attempt']['negotiated_width'] = negotiated
     require(read(ctl) == 'released' and children(port) == {b, audio}
-            and int(read(ROOT / port / 'current_link_width')) >= g.get('width', 16),
-            'Incomplete release')
+            and negotiated in (4, 8, 16) and negotiated >= g['width'], 'Incomplete release')
     for name, device in ((b, model), (audio, sound)):
         path = ROOT / name
         row = w.e['pci'][name]

@@ -197,7 +197,54 @@ class Reversible(unittest.TestCase):
             self.check_release('0x2684', '0x22ba', swap=True)
         self.w.resource_check.assert_not_called()
 
-    def check_release(self, model, sound, swap=False):
+    def runtime_width(self, width=8):
+        self.e['switch_fence'].update(runtime_ports=True, guarded_ports=sorted(self.e['ports']))
+        self.e['switch_fence'].pop('reversible_port')
+        self.w.r.update(endpoint_scope=['gpu0'], driver_preserved=True)
+        self.e['gpus']['gpu0']['width'] = width
+        self.e['ports'][self.port]['baseline_link_width'] = width
+        return self.ctl.with_name('lab_gpu_boot_width')
+
+    def test_runtime_width_capability_and_legacy(self):
+        attr = self.runtime_width()
+        def command():
+            return rev.release_command(self.w, 'gpu0', self.ctl)
+        self.assertEqual(command(), ('release', None))
+        attr.write_text('8\n')
+        self.assertEqual(command(), ('release', 8))
+        attr.write_text('4\n')
+        self.assertEqual(command(), ('release x8', 4))
+        for bad in ('', 'x8', '2', '16 extra'):
+            attr.write_text(bad)
+            with self.assertRaises(ValueError):
+                command()
+        self.e['switch_fence']['runtime_ports'] = False
+        self.assertEqual(command(), ('release', None))
+
+    def test_conflicting_width_rejected_before_write(self):
+        self.runtime_width().write_text('16\n')
+        self.enroll_pair()
+        with patch.object(rev, 'control', return_value=self.ctl), patch.object(rev, 'empty',
+                return_value=True), patch.object(rev, 'write') as write:
+            for invalid in (16, 2, 8.0, None):
+                self.e['ports'][self.port]['baseline_link_width'] = invalid
+                with self.assertRaisesRegex(ValueError, 'width enrollment'):
+                    rev.release_once(self.w, 'gpu0', True)
+            write.assert_not_called()
+
+    def test_runtime_release_at_enrolled_width(self):
+        self.runtime_width().write_text('16\n')
+        self.check_release('0x2b85', '0x22e8', command='release x8', negotiated=8)
+        self.assertEqual(self.w.r['release_attempt']['boot_width'], 16)
+        self.assertEqual(self.w.r['release_attempt']['negotiated_width'], 8)
+
+    def test_no_bind_below_enrolled_width(self):
+        self.runtime_width().write_text('16\n')
+        with self.assertRaisesRegex(ValueError, 'Incomplete release'):
+            self.check_release('0x2b85', '0x22e8', command='release x8', negotiated=4)
+        self.w.resource_check.assert_not_called()
+
+    def check_release(self, model, sound, swap=False, command='release', negotiated=16):
         bdf = self.e['gpus']['gpu0']['bdf']
         audio = bdf[:-1] + '1'
         self.device((self.root / self.port).resolve(), audio, '0x10de', '0x040300')
@@ -205,12 +252,12 @@ class Reversible(unittest.TestCase):
             (self.root / name / 'device').write_text(ident)
             (self.root / name / 'driver_override').write_text(rev.STAGED)
         self.e['pci'] = executor.pci()
-        (self.root / self.port / 'current_link_width').write_text('16')
+        (self.root / self.port / 'current_link_width').write_text(str(negotiated))
         operations = []
 
         def write(w, path, value):
             operations.append((path.name, value))
-            if value == 'release':
+            if value == command:
                 self.ctl.write_text('released')
                 if swap:
                     (self.root / bdf / 'device').write_text('0x2c05')
@@ -224,7 +271,7 @@ class Reversible(unittest.TestCase):
                 patch.object(rev, 'empty', return_value=True), patch.object(rev, 'write', side_effect=write), \
                 patch.object(live, 'checked_tree'):
             self.assertTrue(rev.release_once(self.w, 'gpu0', True))
-        self.assertEqual(operations, [('lab_gpu_isolation', 'release'),
+        self.assertEqual(operations, [('lab_gpu_isolation', command),
                                       ('driver_override', ''), ('bind', bdf)])
         self.assertEqual(executor.read(self.root / audio / 'driver_override'), rev.STAGED)
 

@@ -2,8 +2,8 @@ What:		/sys/bus/pci/devices/<BDF>/lab_gpu_isolation
 Date:		December 2026
 Contact:	PCI lab maintainers
 Description:
-		Available on one eligible downstream bridge explicitly
-		selected for isolation and reversible maintenance. Reads
+		Available on runtime-discovered GPU downstream bridges or
+		one bridge selected for reversible maintenance. Reads
 		report the software gate, either "isolated" or "released".
 		Check the hardware link state separately after errors.
 
@@ -21,3 +21,21 @@ Description:
 		state. Reopen it only after checking DPC, the new windows
 		and the authorized GPU enrollment. An old open descriptor
 		cannot release a replacement device.
+
+		Plain "release" uses the width recorded at discovery as a
+		minimum (x16 on a legacy selector). On a runtime bridge with
+		lab_gpu_boot_width, "release x4", "release x8" and "release x16"
+		specify the authorized minimum width for this operation only.
+		Only x4, x8 and x16 negotiated widths are supported. The
+		software checks width after settling and before publication.
+		This does not reconfigure the switch or update the binding.
+
+What:		/sys/bus/pci/devices/<BDF>/lab_gpu_boot_width
+Date:		December 2026
+Contact:	PCI lab maintainers
+Description:
+		Read-only initial width in lanes (4, 8 or 16) for a pinned
+		runtime GPU bridge. Its presence signals support for explicit
+		release widths on the adjacent lab_gpu_isolation control.
+		The discovery width survives a reprobe on the same boot path.
+		Read current_link_width separately to check actual training.

@@ -351,19 +351,28 @@ static bool lab_windows_ready(struct pci_dev *port)
 	return true;
 }
 
-static bool lab_link(struct pci_dev *port, bool enabled)
+/* A zero floor means that the link must be disabled. */
+static bool lab_link(struct pci_dev *port, unsigned int min_width)
 {
-	const struct lab_binding *s = lab_binding_for(port);
+	unsigned int width;
 	u16 ctl, sta;
 
 	if (pcie_capability_read_word(port, PCI_EXP_LNKCTL, &ctl) ||
 	    pcie_capability_read_word(port, PCI_EXP_LNKSTA, &sta) ||
 	    ctl == 0xffff || sta == 0xffff || (sta & PCI_EXP_LNKSTA_LT))
 		return false;
-	if (!enabled)
+	if (!min_width)
 		return (ctl & PCI_EXP_LNKCTL_LD) && !(sta & PCI_EXP_LNKSTA_DLLLA);
-	return !(ctl & PCI_EXP_LNKCTL_LD) && (sta & PCI_EXP_LNKSTA_DLLLA) &&
-	       FIELD_GET(PCI_EXP_LNKSTA_NLW, sta) >= (s ? s->width : 16);
+	if ((ctl & PCI_EXP_LNKCTL_LD) || !(sta & PCI_EXP_LNKSTA_DLLLA))
+		return false;
+
+	width = FIELD_GET(PCI_EXP_LNKSTA_NLW, sta);
+	if ((width != 4 && width != 8 && width != 16) || width < min_width) {
+		pci_info(port, "LAB|GPU-REV release width x%u rejected, minimum x%u\n",
+			 width, min_width);
+		return false;
+	}
+	return true;
 }
 
 static int lab_isolate(struct pci_dev *port)
@@ -372,7 +381,7 @@ static int lab_isolate(struct pci_dev *port)
 		return -EBUSY;
 	port->lab_gpu_isolate = 1;
 	if (pci_lab_gpu_isolate(port) || !pcie_wait_for_link(port, false) ||
-	    !lab_link(port, false))
+	    !lab_link(port, 0))
 		return -EIO;
 	return pci_save_state(port);
 }
@@ -388,7 +397,8 @@ static bool lab_bar(struct pci_dev *dev, int bar, int window, resource_size_t si
 }
 
 /* Probe only slot zero. Keep both functions unbound for operator validation. */
-static int lab_stage(struct pci_dev *port, const struct lab_gpu_profile *profile)
+static int lab_stage(struct pci_dev *port, const struct lab_gpu_profile *profile,
+		     unsigned int min_width)
 {
 	struct pci_bus *bus = port->subordinate;
 	struct pci_dev *dev, *gpu = NULL, *audio = NULL;
@@ -424,7 +434,7 @@ static int lab_stage(struct pci_dev *port, const struct lab_gpu_profile *profile
 	    !lab_bar(gpu, 5, PCI_BRIDGE_IO_WINDOW, 128) ||
 	    !lab_bar(audio, 0, PCI_BRIDGE_MEM_WINDOW, SZ_16K))
 		return -ENOSPC;
-	if (!lab_link(port, true) || !pci_device_is_present(gpu) ||
+	if (!lab_link(port, min_width) || !pci_device_is_present(gpu) ||
 	    !pci_device_is_present(audio) || pci_save_state(port))
 		return -EIO;
 	pci_bus_add_devices(bus);
@@ -446,7 +456,7 @@ static bool lab_release_cancelled(struct pci_dev *port)
 	       (lab_fault_port(port) && lab_branch_closed(port));
 }
 
-static bool lab_wait_release_link(struct pci_dev *port)
+static bool lab_wait_release_link(struct pci_dev *port, unsigned int min_width)
 {
 	ktime_t start = ktime_get();
 	ktime_t end = ktime_add_ms(start, LAB_GPU_RELEASE_WAIT_MS);
@@ -474,10 +484,10 @@ static bool lab_wait_release_link(struct pci_dev *port)
 	}
 
 	msleep(100);
-	return !lab_release_cancelled(port) && lab_link(port, true);
+	return !lab_release_cancelled(port) && lab_link(port, min_width);
 }
 
-static int lab_release(struct pci_dev *port)
+static int lab_release(struct pci_dev *port, unsigned int min_width)
 {
 	const struct lab_binding *s = lab_binding_for(port);
 	struct pci_bus *bus = port->subordinate;
@@ -488,7 +498,7 @@ static int lab_release(struct pci_dev *port)
 
 	if (!port->lab_gpu_isolate || !list_empty(&bus->devices))
 		return -EBUSY;
-	if (!lab_link(port, false) || !lab_windows_ready(port))
+	if (!lab_link(port, 0) || !lab_windows_ready(port))
 		return -ENOSPC;
 	if (pci_read_config_dword(port, PCI_PRIMARY_BUS, &buses) ||
 	    (u8)buses != port->bus->number || (u8)(buses >> 8) != bus->number ||
@@ -507,7 +517,7 @@ static int lab_release(struct pci_dev *port)
 	ret = -EIO;
 	if (pcie_capability_clear_word(port, PCI_EXP_LNKCTL,
 				       PCI_EXP_LNKCTL_LD | PCI_EXP_LNKCTL_RL) ||
-	    !lab_wait_release_link(port))
+	    !lab_wait_release_link(port, min_width))
 		goto rollback;
 	ret = -ENODEV;
 	if (!pci_bus_read_dev_vendor_id(bus, 0, &id, 1000) ||
@@ -525,7 +535,7 @@ static int lab_release(struct pci_dev *port)
 		goto rollback;
 	}
 	port->lab_gpu_isolate = 0;
-	ret = lab_stage(port, profile);
+	ret = lab_stage(port, profile, min_width);
 	if (!ret)
 		return 0;
 
@@ -556,24 +566,53 @@ static ssize_t lab_gpu_isolation_show(struct device *dev,
 	return ret;
 }
 
+/*
+ * A runtime enrollment can follow a deliberate width change after PCI
+ * discovery. Keep the override on this call's stack, never in the binding.
+ * Zero selects isolation. Legacy selectors have no runtime enrollment.
+ */
+static int lab_command(const struct lab_binding *binding, const char *buf, size_t count)
+{
+	if (memchr(buf, 0, count))
+		return -EINVAL;
+	if (sysfs_streq(buf, "isolate"))
+		return 0;
+	if (sysfs_streq(buf, "release"))
+		return binding ? binding->width : 16;
+	if (binding) {
+		if (sysfs_streq(buf, "release x4"))
+			return 4;
+		if (sysfs_streq(buf, "release x8"))
+			return 8;
+		if (sysfs_streq(buf, "release x16"))
+			return 16;
+	}
+	return -EINVAL;
+}
+
 static ssize_t lab_gpu_isolation_store(struct device *dev,
 				       struct device_attribute *attr,
 				       const char *buf, size_t count)
 {
 	struct pci_dev *port = to_pci_dev(dev);
-	int ret;
+	const struct lab_binding *binding;
+	int ret, width;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (!sysfs_streq(buf, "release") && !sysfs_streq(buf, "isolate"))
-		return -EINVAL;
 	if (!mutex_trylock(&pci_rescan_remove_lock))
 		return -EBUSY;
 	ret = -ENODEV;
 	if (!lab_target(port) || !port->subordinate ||
 	    pci_dev_is_disconnected(port))
 		goto out;
-	if (lab_binding_for(port)) {
+	binding = lab_binding_for(port);
+	width = lab_command(binding, buf, count);
+	if (width < 0) {
+		ret = width;
+		goto out;
+	}
+	if (binding) {
 		u16 ctl, sta;
 
 		if (!lab_fault_port(port) || lab_branch_closed(port) ||
@@ -586,9 +625,9 @@ static ssize_t lab_gpu_isolation_store(struct device *dev,
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		goto out;
-	ret = sysfs_streq(buf, "release") ? lab_release(port) : lab_isolate(port);
-	pci_info(port, "LAB|GPU-REV %s rc=%d\n",
-		 sysfs_streq(buf, "release") ? "release" : "isolate", ret);
+	ret = width ? lab_release(port, width) : lab_isolate(port);
+	pci_info(port, "LAB|GPU-REV %s rc=%d min_width=%d\n",
+		 width ? "release" : "isolate", ret, width);
 	pm_runtime_put(dev);
 out:
 	pci_unlock_rescan_remove();
@@ -596,9 +635,29 @@ out:
 }
 static DEVICE_ATTR_RW(lab_gpu_isolation);
 
+static ssize_t lab_gpu_boot_width_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	const struct lab_binding *binding = lab_binding_for(to_pci_dev(dev));
+
+	if (!binding)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", binding->width);
+}
+static DEVICE_ATTR_RO(lab_gpu_boot_width);
+
 static void lab_create_control(struct pci_dev *port)
 {
-	int ret = device_create_file(&port->dev, &dev_attr_lab_gpu_isolation);
+	int ret;
+
+	ret = device_create_file(&port->dev, &dev_attr_lab_gpu_boot_width);
+	if (ret) {
+		pci_warn(port, "LAB|GPU-REV boot width unavailable rc=%d\n", ret);
+		return;
+	}
+	ret = device_create_file(&port->dev, &dev_attr_lab_gpu_isolation);
+	if (ret)
+		device_remove_file(&port->dev, &dev_attr_lab_gpu_boot_width);
 
 	pci_info(port, "LAB|GPU-REV runtime control rc=%d\n", ret);
 }
@@ -614,7 +673,7 @@ void pci_lab_gpu_add_files(struct pci_dev *port)
 	    !port->link_active_reporting ||
 	    pcie_capability_read_dword(port, PCI_EXP_LNKCAP, &cap) ||
 	    FIELD_GET(PCI_EXP_LNKCAP_MLW, cap) != 16 ||
-	    !lab_link(port, false))
+	    !lab_link(port, 0))
 		return;
 	up = pci_upstream_bridge(port);
 	if (system_state < SYSTEM_RUNNING && !lab_root[0]) {
@@ -630,5 +689,7 @@ void pci_lab_gpu_del_files(struct pci_dev *port)
 {
 	if (lab_binding_for(port) || (lab_port[0] && !strcasecmp(pci_name(port), lab_port)))
 		device_remove_file(&port->dev, &dev_attr_lab_gpu_isolation);
+	if (lab_binding_for(port))
+		device_remove_file(&port->dev, &dev_attr_lab_gpu_boot_width);
 }
 #endif

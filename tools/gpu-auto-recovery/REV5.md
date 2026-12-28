@@ -120,6 +120,44 @@ receiver, an inaccessible switch or a global driver failure may still
 require hardware service. This trial does not inject DPC, cycle slot
 power, write firmware or schedule recovery reboots.
 
+## Recovery after an intentional width change
+
+Re-enroll a changed port only after validating the running GPU and
+the new width. In the runtime profile the GPU and port enrollment must
+identify the same UUID and agree on a width of 4, 8 or 16. The minimum
+comes from the healthy enrollment. A failing link cannot set its own
+minimum by negotiating fewer lanes.
+
+A kernel with the width extension exposes a read-only
+`lab_gpu_boot_width` on each discovered port. If the enrolled width
+differs, the controller issues one write such as `release x8` for that
+attempt. The kernel checks the minimum after settling and before
+publishing staged devices. The controller also checks the link before
+binding. The ordinary `release` operation retains its original discovery
+minimum. The firmware width, speed and boot binding are unchanged.
+
+The controller records the boot width, enrolled width, command and, on
+a successful return, negotiated width. A missing boot-width attribute
+selects the existing plain command. It cannot relax an older kernel's
+minimum. A failed command is never retried with another width. Keep
+unsupported widths, inconsistent enrollment and ambiguous rollback
+closed for review. Deploy the kernel and controller together using the
+normal kernel, module and manifest checks.
+
+### Server 147, 28 December 2026
+
+The original rev5 image discovered port 24 at ×16. A subsequent
+Gen4 ×8 trial registered GPU 4 at ×8. After a natural Surprise Down,
+an operator restored the empty downstream port to ×16 and exercised
+the controller's compatibility path once. The other seven bindings
+and client identities were unchanged. All seven CUDA round trips
+passed. The existing kernel allowed about one second of training.
+All 30 Switchtec receiver reads bracketed by enabled port samples
+returned zero. No width was negotiated. The port was isolated again.
+This tests the compatibility path. The new kernel command was tested
+with simulated PCI I/O and compiled against rev5 headers. Hardware
+validation of a successful reduced-width return is still required.
+
 ## Five-second guarded release
 
 This source change postdates the original rev5 image. Verify the running

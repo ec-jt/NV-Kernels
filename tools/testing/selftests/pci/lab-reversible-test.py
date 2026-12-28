@@ -35,6 +35,7 @@ def main():
     assert "PCI_BRIDGE_MEM_WINDOW, profile->bar0" in stages
     assert "PCI_BRIDGE_PREF_MEM_WINDOW, profile->bar1" in stages
     assert stages.index("driver_set_override") < stages.index("pci_bus_add_devices")
+    assert stages.index("lab_link(port, min_width)") < stages.index("pci_bus_add_devices")
     assert stages.index("lab_bar(") < stages.index("pci_bus_add_devices")
     assert "pci_assign_unassigned_bridge_resources" not in source
     assert "pci_rescan_bus" not in source and "reset_subordinate" not in source
@@ -47,7 +48,7 @@ def main():
     assert "else if (realloc_head && pci_lab_gpu_pair(bus))" in setup
     body = [function(setup, "lab_gpu_window")] + [
         function(source, name) for name in ("lab_valid_bdf", "lab_gpu_reversible_setup",
-                                             "lab_range_ok", "lab_isolate", "lab_release_cancelled",
+                                             "lab_range_ok", "lab_link", "lab_command", "lab_isolate", "lab_release_cancelled",
                                              "lab_wait_release_link", "lab_release")]
     harness = (HERE / "lab-reversible-test.c").read_text()
     harness = harness.replace("/* PROFILES */", profiles)

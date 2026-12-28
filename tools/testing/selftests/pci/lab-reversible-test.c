@@ -32,6 +32,9 @@
 #define PCI_EXP_LNKCTL_RL 0x20
 #define PCI_EXP_LNKSTA 0x12
 #define PCI_EXP_LNKSTA_DLLLA 0x2000
+#define PCI_EXP_LNKSTA_LT 0x0800
+#define PCI_EXP_LNKSTA_NLW 0x03f0
+#define FIELD_GET(mask, reg) (((reg) & (mask)) >> 4)
 #define atomic64_set(p, v) (*(p) = (v))
 #define atomic_set_release atomic64_set
 #define atomic_read_acquire(p) (*(p))
@@ -75,7 +78,7 @@ static struct pci_dev endpoint, port = {
 	.bus = &parent, .subordinate = &bus, .lab_gpu_isolate = true,
 	.link_active_reporting = true,
 };
-struct lab_binding { u16 device; };
+struct lab_binding { u16 device; u8 width; };
 static const struct lab_binding *binding;
 #define lab_binding_for(p) binding
 static char lab_port[13];
@@ -89,9 +92,13 @@ static int hex_to_bin(char c)
 	return strchr("0123456789abcdefABCDEF", c) ? 0 : -1;
 }
 
-static bool lab_link(struct pci_dev *p, bool up)
+static unsigned int negotiated = 16;
+
+static bool sysfs_streq(const char *a, const char *b)
 {
-	return p == &port && up != disabled && (!up || !wrong_width);
+	size_t len = strlen(b);
+
+	return !strncmp(a, b, len) && (!a[len] || !strcmp(a + len, "\n"));
 }
 
 static bool lab_windows_ready(struct pci_dev *p)
@@ -134,14 +141,18 @@ static void msleep(int ms)
 
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *v)
 {
-	assert(p == &port && !disabled && p->lab_gpu_isolate);
+	assert(p == &port && p->lab_gpu_isolate);
+	if (disabled) {
+		*v = where == PCI_EXP_LNKCTL ? PCI_EXP_LNKCTL_LD : 0;
+		return 0;
+	}
 	if (where == PCI_EXP_LNKCTL) {
 		*v = lost_enable ? PCI_EXP_LNKCTL_LD : 0;
 		return 0;
 	}
 	assert(where == PCI_EXP_LNKSTA && elapsed >= 20);
 	*v = bad_status ? 0xffff : (training_ok && elapsed >= activate_at ?
-				    PCI_EXP_LNKSTA_DLLLA : 0);
+				    PCI_EXP_LNKSTA_DLLLA | ((wrong_width ? 2 : negotiated) << 4) : 0);
 	return bad_read ? -EIO : 0;
 }
 
@@ -170,8 +181,10 @@ static int pci_save_state(struct pci_dev *p)
 	return 0;
 }
 
-static int lab_stage(struct pci_dev *p, const struct lab_gpu_profile *profile)
+static int lab_stage(struct pci_dev *p, const struct lab_gpu_profile *profile,
+		     unsigned int min_width)
 {
+	assert(min_width && negotiated >= min_width);
 	assert(profile->gpu == gpu_id >> 16 && profile->audio == audio_id >> 16);
 	assert(profile->bar0 == (profile->gpu == 0x2684 ? SZ_16M : SZ_64M));
 	assert(profile->bar1 == (profile->gpu == 0x2c05 ? SZ_16G : SZ_32G));
@@ -189,6 +202,44 @@ static void pci_stop_and_remove_bus_device(struct pci_dev *p)
 }
 
 /* KERNEL */
+
+#define command(text) lab_command(binding, text, sizeof(text) - 1)
+
+static void test_runtime_width(void)
+{
+	const struct lab_binding pinned = { .device = 0x2684, .width = 16 };
+	int old_requests = requests;
+
+	bus.devices = NULL;
+	assert(!lab_isolate(&port));
+	assert(command("release x8") == -EINVAL);
+	assert(command("release") == 16);
+	binding = &pinned;
+	assert(command("isolate") == 0);
+	assert(command("release x2") == -EINVAL);
+	assert(command("release x8\0extra") == -EINVAL);
+	assert(command("release x8 ") == -EINVAL);
+	assert(command("release x16") == 16);
+	assert(command("release x4") == 4);
+	assert(command("release x8\n") == 8);
+	negotiated = 8;
+	assert(lab_release(&port, command("release")) == -EIO && disabled);
+	negotiated = 4;
+	assert(lab_release(&port, command("release x8")) == -EIO && disabled);
+	negotiated = 12;
+	assert(lab_release(&port, command("release x8")) == -EIO && disabled);
+	assert(requests == old_requests);
+	negotiated = 8;
+	assert(!lab_release(&port, command("release x8")));
+	assert(command("release") == 16 && requests == old_requests + 2);
+	bus.devices = NULL;
+	assert(!lab_isolate(&port));
+	negotiated = 2;
+	assert(lab_release(&port, command("release x4")) == -EIO && disabled);
+	negotiated = 4;
+	assert(!lab_release(&port, command("release x4")));
+	binding = NULL;
+}
 
 int main(void)
 {
@@ -226,85 +277,86 @@ int main(void)
 
 	port.lab_dpc_closed = port.lab_pause_until = 1;
 	ready = false;
-	assert(lab_release(&port) == -ENOSPC && links == 0);
+	assert(lab_release(&port, 16) == -ENOSPC && links == 0);
 	ready = true;
 	buses++;
-	assert(lab_release(&port) == -EINVAL && links == 0);
+	assert(lab_release(&port, 16) == -EINVAL && links == 0);
 	assert(port.lab_dpc_closed && port.lab_pause_until);
 	buses--;
 	fault_at = 60;
-	assert(lab_release(&port) == -EIO && disabled && !scans);
+	assert(lab_release(&port, 16) == -EIO && disabled && !scans);
 	assert(port.lab_dpc_closed && !port.lab_pause_until && !requests);
 	fault_at = 0;
 	training_ok = false;
 	close_at = 1530;
-	assert(lab_release(&port) == -EIO && disabled && !scans);
+	assert(lab_release(&port, 16) == -EIO && disabled && !scans);
 	assert(root_closed && elapsed == close_at && !requests);
 	root_closed = false;
 	close_at = 0;
 	fault_at = 2460;
-	assert(lab_release(&port) == -EIO && disabled && elapsed == fault_at);
+	assert(lab_release(&port, 16) == -EIO && disabled && elapsed == fault_at);
 	fault_at = 0;
-	assert(lab_release(&port) == -EIO && disabled && !scans);
+	assert(lab_release(&port, 16) == -EIO && disabled && !scans);
 	assert(elapsed == 5000 && links == 4 && !requests);
 	training_ok = true;
 	gone = true;
-	assert(lab_release(&port) == -EIO && disabled && elapsed == 20);
+	assert(lab_release(&port, 16) == -EIO && disabled && elapsed == 20);
 	gone = false;
 	bad_read = true;
-	assert(lab_release(&port) == -EIO && disabled && elapsed == 20);
+	assert(lab_release(&port, 16) == -EIO && disabled && elapsed == 20);
 	bad_read = false;
 	bad_status = true;
-	assert(lab_release(&port) == -EIO && disabled && elapsed == 20);
+	assert(lab_release(&port, 16) == -EIO && disabled && elapsed == 20);
 	bad_status = false;
 	lost_enable = true;
-	assert(lab_release(&port) == -EIO && disabled && elapsed == 20);
+	assert(lab_release(&port, 16) == -EIO && disabled && elapsed == 20);
 	lost_enable = false;
 	port.link_active_reporting = false;
-	assert(lab_release(&port) == -EIO && disabled && !elapsed);
+	assert(lab_release(&port, 16) == -EIO && disabled && !elapsed);
 	port.link_active_reporting = true;
 	wrong_width = true;
-	assert(lab_release(&port) == -EIO && disabled && !requests);
+	assert(lab_release(&port, 16) == -EIO && disabled && !requests);
 	wrong_width = false;
 	activate_at = 5010;
-	assert(lab_release(&port) == -EIO && disabled && elapsed == 5000 && !requests);
+	assert(lab_release(&port, 16) == -EIO && disabled && elapsed == 5000 && !requests);
 	activate_at = 0;
 	binding = &(struct lab_binding){ .device = 0x2684 };
-	assert(lab_release(&port) == -ENODEV && disabled && !scans);
+	assert(lab_release(&port, 16) == -ENODEV && disabled && !scans);
 	binding = NULL;
 	wrong_id = true;
-	assert(lab_release(&port) == -ENODEV && disabled && !scans);
+	assert(lab_release(&port, 16) == -ENODEV && disabled && !scans);
 	wrong_id = false;
 	bad_audio = true;
-	assert(lab_release(&port) == -ENODEV && disabled && !scans);
+	assert(lab_release(&port, 16) == -ENODEV && disabled && !scans);
 	bad_audio = false;
 	stage_error = -ENOSPC;
-	assert(lab_release(&port) == -ENOSPC && disabled && removals == 1);
+	assert(lab_release(&port, 16) == -ENOSPC && disabled && removals == 1);
 	assert(port.lab_gpu_isolate && !bus.devices);
 	stage_error = 0;
 	activate_at = 4120;
-	assert(!lab_release(&port) && !disabled && !port.lab_gpu_isolate);
+	assert(!lab_release(&port, 16) && !disabled && !port.lab_gpu_isolate);
 	assert(elapsed == 4220);
 	activate_at = 0;
 	assert(!port.lab_dpc_closed);
 	port.lab_dpc_closed = 1;
-	assert(lab_release(&port) == -EBUSY && scans == 2);
+	assert(lab_release(&port, 16) == -EBUSY && scans == 2);
 	assert(port.lab_dpc_closed);
 	assert(lab_isolate(&port) == -EBUSY && !disabled);
 	bus.devices = NULL;
 	assert(!lab_isolate(&port) && disabled && port.lab_gpu_isolate);
 	gpu_id = 0x2b8710de;
-	assert(lab_release(&port) == -ENODEV && disabled && scans == 2);
+	assert(lab_release(&port, 16) == -ENODEV && disabled && scans == 2);
 	gpu_id = 0x2c0510de;
-	assert(lab_release(&port) == -ENODEV && disabled && scans == 2);
+	assert(lab_release(&port, 16) == -ENODEV && disabled && scans == 2);
 	audio_id = 0x22e910de;
-	assert(!lab_release(&port) && scans == 3);
+	assert(!lab_release(&port, 16) && scans == 3);
 	bus.devices = NULL;
 	assert(!lab_isolate(&port) && disabled);
 	gpu_id = 0x268410de;
-	assert(lab_release(&port) == -ENODEV && disabled && scans == 3);
+	assert(lab_release(&port, 16) == -ENODEV && disabled && scans == 3);
 	audio_id = 0x22ba10de;
-	assert(!lab_release(&port) && scans == 4);
+	assert(!lab_release(&port, 16) && scans == 4);
+	test_runtime_width();
 	puts("PASS: reservation, isolation guards, failure rollback and live release");
 	return 0;
 }
