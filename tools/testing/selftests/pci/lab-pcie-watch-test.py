@@ -15,6 +15,66 @@ w = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(w)
 
 
+class LateEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.anchor = dict(MESSAGE='pcieport 0000:03:01.0: DPC: containment event, status:0x0001: '
+                           'unmasked uncorrectable error detected', _BOOT_ID='abcd',
+                           __MONOTONIC_TIMESTAMP='2123', __REALTIME_TIMESTAMP='99800000')
+        self.xid = dict(self.anchor, MESSAGE='NVRM: Xid (PCI:0000:05:00): 79, GPU has fallen off the bus.',
+                        __REALTIME_TIMESTAMP='100049225', __MONOTONIC_TIMESTAMP='251348')
+        self.i = dict(captured_at=100, identity=dict(boot='ab-cd'), manual=False,
+                      trigger=[w.kernel_event(self.anchor)], recent_events=[],
+                      inventory={'u': dict(bdf='0000:05:00.0', upstream_port='0000:03:01.0')},
+                      gpu_after=dict(rc=0, gpus={'sibling': {}}))
+
+    def follow(self, *rows, **changes):
+        result = dict(rc=0, out='\n'.join(map(w.json.dumps, rows)), truncated=False, err='')
+        result.update(changes)
+        with patch.object(w, 'command', return_value=result), patch.object(w.time, 'time', return_value=104), \
+                patch.object(w.time, 'sleep') as sleep:
+            w.late_loss_evidence(self.i)
+        return sleep
+
+    def test_late_xid_is_deduplicated_without_refreshing_incident(self):
+        sleep = self.follow(self.anchor, self.xid, self.xid)
+        sleep.assert_called_once_with(1)
+        self.follow(self.anchor, self.xid)
+        self.assertEqual(self.i['recent_events'], [w.kernel_event(self.xid)])
+        self.assertEqual(self.i['trigger'], [w.kernel_event(self.anchor)])
+        self.assertEqual(self.i['captured_at'], 100)
+
+    def test_scope_and_conflicting_faults(self):
+        for row in (dict(self.xid, _BOOT_ID='bad'), dict(self.xid, __MONOTONIC_TIMESTAMP='1'),
+                    dict(self.xid, MESSAGE=self.xid['MESSAGE'].replace('05:00', '04:00')),
+                    dict(self.xid, MESSAGE='NVRM: LAB_REBOOT required=1'),
+                    dict(self.anchor, __REALTIME_TIMESTAMP='101000000')):
+            with self.subTest(row=row):
+                try:
+                    self.follow(self.anchor, self.xid, row)
+                except ValueError:
+                    self.assertEqual(row['_BOOT_ID'], 'bad')
+                self.assertEqual(self.i['recent_events'], [])
+        self.follow(self.anchor, dict(self.xid, __REALTIME_TIMESTAMP='105000001'))
+        self.assertEqual(self.i['recent_events'], [])
+
+    def test_no_evidence_from_incomplete_query(self):
+        for kw in ({'truncated': True}, {'rc': 124}, {'err': 'journal rotated'}):
+            self.follow(self.anchor, self.xid, **kw)
+            self.assertEqual(self.i['recent_events'], [])
+        self.follow(self.xid)
+        self.follow(self.anchor)
+        self.follow(self.anchor, *([self.xid] * 300))
+        self.assertEqual(self.i['recent_events'], [])
+
+    def test_manual_and_visible_target_are_skipped(self):
+        self.i['manual'] = True
+        self.follow(self.anchor, self.xid).assert_not_called()
+        self.i['manual'] = False
+        self.i['gpu_after']['gpus']['u'] = {}
+        self.follow(self.anchor, self.xid).assert_not_called()
+        self.assertEqual(self.i['recent_events'], [])
+
+
 class JournalTests(unittest.TestCase):
     def test_cached_counters_are_diagnostic_and_missing_is_unknown(self):
         b = '0000:c0:01.1'

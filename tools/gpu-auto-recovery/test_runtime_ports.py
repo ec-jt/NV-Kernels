@@ -1,4 +1,5 @@
 """Offline runtime port tests. No PCI, service or driver operations."""
+import json
 import unittest
 import runpy
 from copy import deepcopy
@@ -87,6 +88,38 @@ class RuntimePorts(unittest.TestCase):
     def test_no_shared_driver(self):
         with self.assertRaisesRegex(AssertionError, 'teardown prohibited'):
             executor.Executor.unload_driver(self.w)
+
+    def test_single_gpu_journal_arrives_during_probes(self):
+        from policy import decide
+        watch = runpy.run_path(str(Path(__file__).parents[1] / 'testing/selftests/pci/lab-pcie-watch.py'))
+        follow = watch['late_loss_evidence']
+        e = self.e
+        u = list(e['gpus'])[1]
+        g = e['gpus'][u]
+        anchor = dict(_BOOT_ID='abcd', __REALTIME_TIMESTAMP='194150000', __MONOTONIC_TIMESTAMP='150000',
+                      MESSAGE=f"pcieport {g['port']}: DPC: containment event, status:0x0001: "
+                              "unmasked uncorrectable error detected")
+        xid = dict(anchor, __REALTIME_TIMESTAMP='195049225', __MONOTONIC_TIMESTAMP='1049225',
+                   MESSAGE=f"NVRM: Xid (PCI:{g['bdf'][:-2]}): 79, GPU has fallen off the bus.")
+        incident = dict(identity=dict(boot=e['boot'], host_uuid=e['host_uuid']), captured_at=195,
+                        trigger=[watch['kernel_event'](anchor)], recent_events=[], manual=False,
+                        inventory={k: dict(bdf=v['bdf'], upstream_port=v['port']) for k, v in e['gpus'].items()},
+                        gpu_after=dict(rc=0, gpus={k: dict(bdf=v['bdf'], recovery_action='None')
+                                                  for k, v in e['gpus'].items() if k != u}))
+        self.assertEqual(decide(e, incident, self.h, 205)['reason'], 'Missing GPU without corroboration')
+        for messages in ([anchor], [anchor, xid, dict(xid, MESSAGE='NVRM: LAB_REBOOT required=1')],
+                         [anchor, xid]):
+            case = deepcopy(incident)
+            response = dict(rc=0, out='\n'.join(map(json.dumps, messages)), truncated=False)
+            with patch.dict(follow.__globals__, command=Mock(return_value=response)):
+                follow(case)
+            decision = decide(e, case, self.h, 205)
+            if messages == [anchor, xid]:
+                self.assertEqual(decision, sf.single_plan(e, u, 'missing'))
+                stale = decide(e, case, dict(self.h, updated_at=376), 376)
+                self.assertEqual(stale['action'], 'ignore')
+            else:
+                self.assertEqual(decision['action'], 'ignore')
 
     def test_sampler_beats_journal(self):
         from policy import decide

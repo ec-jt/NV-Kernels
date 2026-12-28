@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 
-VERSION = "1.4"
+VERSION = "1.5"
 BDF = re.compile(r"\b[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]\b")
 FAULT = re.compile(r"NVRM:.*(?:Xid|fallen|RmInitAdapter|GPU.*lost|LAB_REBOOT)|LAB_REBOOT|LAB\|GPU-REV RxErr|PCIe Bus Error|"
                    r"AER:.*(?:error|fail|received|recover)|DPC:.*(?:containment|fail)|"
@@ -289,6 +289,95 @@ def pair_followup(events, history, inventory, boot, now):
     return dpc and seen == targets
 
 
+def kernel_event(entry):
+    message = entry.get("MESSAGE", "")
+    if isinstance(message, str) and FAULT.search(message):
+        return {"kind": "kernel", "message": message[:12000], "severe": bool(SEVERE.search(message)),
+                "realtime_us": entry.get("__REALTIME_TIMESTAMP"),
+                "monotonic_us": entry.get("__MONOTONIC_TIMESTAMP"), "boot": entry.get("_BOOT_ID")}
+
+
+def late_loss_evidence(first):
+    """Reconcile a local DPC with a missing GPU before publishing the bundle.
+
+    The streaming reader can be behind even when the probes have finished.
+    Do not drain it, move its cursor, refresh the incident time or widen the
+    controller's five-second evidence window. Keep the original trigger.
+    """
+    snap = first.get("gpu_after", {})
+    if first["manual"] or snap.get("rc") != 0 or snap.get("truncated"):
+        return
+    boot = first["identity"]["boot"].replace("-", "")
+    local = [e for e in first["trigger"] if e.get("kind") == "kernel" and
+             "DPC: containment" in e["message"]]
+    if len(local) != 1 or local[0]["boot"].replace("-", "") != boot:
+        return
+    dpc = local[0]
+    m = re.fullmatch(r"pcieport (\S+): DPC: containment event, status:0x[0-9a-fA-F]{4}: "
+                     r"unmasked uncorrectable error detected", dpc["message"])
+    if not m or not BDF.fullmatch(m[1]):
+        return
+    missing = [row["bdf"] for u, row in first["inventory"].items()
+               if row.get("upstream_port") == m[1] and u not in snap.get("gpus", {})]
+    if len(missing) != 1 or not BDF.fullmatch(missing[0]) or not snap.get("gpus"):
+        return
+    target = missing[0][:-2].lower()
+    stamp = first["captured_at"]
+    start = int(dpc["realtime_us"])
+    if not stamp - 45 <= start / 1e6 <= stamp:
+        return
+    end = int(stamp * 1e6) + 5_000_000
+    # On machines without a BMC probe, the snapshot can finish in <1 s.
+    delay = stamp + 5 - time.time()
+    if delay > 5:
+        return
+    if delay > 0:
+        time.sleep(delay)
+    result = command(["journalctl", "-k", "-b", boot, "--no-pager", "-q", "-o", "json",
+                      "--since=@" + str(start // 1_000_000), "--until=@" + str(end // 1_000_000 + 1),
+                      "-g", "DPC: containment|NVRM: Xid |LAB_REBOOT|UVM.*fatal|GPU reset required",
+                      "--output-fields=MESSAGE,_BOOT_ID", "-n", "301"], timeout=5, limit=512 * 1024)
+    if result.get("rc") != 0 or result.get("truncated") or result.get("err"):
+        first["journal_followup"] = "unavailable"
+        return
+    lines = result["out"].splitlines()
+    if len(lines) > 300:
+        first["journal_followup"] = "overflow"
+        return
+    seen = {(e.get("realtime_us"), e.get("message"))
+            for e in first["recent_events"] + first["trigger"] if e.get("kind") == "kernel"}
+    found = False
+    additions = []
+    for line in lines:
+        row = json.loads(line)
+        when = int(row["__REALTIME_TIMESTAMP"])
+        if row["_BOOT_ID"] != boot or not isinstance(row["MESSAGE"], str):
+            raise ValueError("Incomplete journal or wrong boot")
+        if not start <= when <= end:
+            continue
+        msg = row["MESSAGE"]
+        if when == start and msg == dpc["message"] and row["__MONOTONIC_TIMESTAMP"] == dpc["monotonic_us"]:
+            found = True
+            continue
+        # Only a matching Xid 79 and its non-global recovery advice can
+        # corroborate this path. No partial promotion on competing faults.
+        xid = re.match(r"NVRM: Xid \(PCI:([0-9a-fA-F:]+)\):\s*(\d+),", msg)
+        if (not xid or xid[1].lower() != target or
+                not (xid[2] == "79" or (xid[2] == "154" and msg.endswith("(PF FLR)"))) or
+                int(row["__MONOTONIC_TIMESTAMP"]) < int(dpc["monotonic_us"])):
+            first["journal_followup"] = "conflicting"
+            return
+        key = (row["__REALTIME_TIMESTAMP"], msg)
+        if key not in seen:
+            additions.append(kernel_event(row))
+            seen.add(key)
+    if not found:
+        first["journal_followup"] = "missing_anchor"
+        return
+    first["journal_followup"] = "complete"
+    first["recent_events"].extend(additions)
+
+
 class Journal:
     def __init__(self, cursor=None):
         self.queue = queue.Queue(maxsize=4096)
@@ -464,6 +553,10 @@ class Recorder:
             first["bmc_after"] = {key: command(["ipmitool", *args], timeout=5, limit=24000) for key, args in (
                 ("clock", ["sel", "time", "get"]), ("chassis", ["chassis", "status"]),
                 ("events", ["sel", "elist", "last", "20"]))}
+        try:
+            late_loss_evidence(first)
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            first["journal_followup"] = "invalid"
         first["capture_finished_at"] = time.time()
         atomic(path, first)
         self.prune()
@@ -493,12 +586,9 @@ class Recorder:
             self.disk_check()
             for entry in journal.drain():
                 self.last_cursor = entry.get("__CURSOR", self.last_cursor)
-                message = entry.get("MESSAGE", "")
-                if not isinstance(message, str) or not FAULT.search(message):
+                event = kernel_event(entry)
+                if not event:
                     continue
-                event = {"kind": "kernel", "message": message[:12000], "severe": bool(SEVERE.search(message)),
-                         "realtime_us": entry.get("__REALTIME_TIMESTAMP"),
-                         "monotonic_us": entry.get("__MONOTONIC_TIMESTAMP"), "boot": entry.get("_BOOT_ID")}
                 if len(pending) < 300:
                     pending.append(event)
                 self.event_window.append(event)

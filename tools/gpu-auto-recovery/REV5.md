@@ -247,3 +247,64 @@ When testing a natural event, verify both new CUDA contexts and any
 pre-existing client processes. Record the actual switch or endpoint
 action, post-action transfers, peer copies, surviving driver bindings and
 rearm result. A replay proves selection only.
+
+## Recorder 1.5 and a late Xid on an individual port
+
+An incident can already contain downstream DPC and a seven-GPU NVML
+snapshot while the background journal reader still has the matching
+Xid 79 queued. The original event list is frozen before the slow probes
+begin. A second capture may be suppressed by the recorder cooldown.
+
+For a local, unmasked hardware DPC with a missing endpoint on its
+inventoried downstream port, the recorder now checks the current boot's
+kernel journal before publishing the completed incident. It matches
+the original DPC message and both timestamps, scans through the existing
+five-second evidence cutoff and merges matching late Xids into
+`recent_events`. A short capture waits only for the remaining interval.
+The early evidence file, original trigger, incident clock, streaming
+cursor, cooldown and controller freshness budget are preserved.
+
+An incomplete query, overflow, missing anchor, mismatched identity or
+conflicting fault supplies no additional authority. Check
+`journal_followup` in the saved incident when diagnosing a missed
+selection. Rely on the controller's normal identity, owner, isolation and
+freshness checks before any recovery. The recorder does not issue PCI
+commands to recover a card.
+
+On 2026-12-28 the Xid for server 148 arrived 49.225 ms after capture.
+An offline replay using the retained boot journal and all 11 original
+controller check times selected only port 32 on the affected switch.
+The policy still rejected expired evidence. The subsequent live
+attempt was separately authorized by the operator. It did not replay
+the expired incident or demonstrate a new automatic trigger.
+
+### Field checks for the five-second kernel wait
+
+The rev5 kernel source already specifies a 5,000 ms guard. Earlier
+images with the same release string can still have the old wait.
+Check the running image and notes against the approved build. A
+livepatch used on the matching image replaced only
+`lab_gpu_isolation_store`. It affects this boot and sets the kernel
+livepatch taint. Do not install that module on the basis of the
+release string alone.
+
+| Server | GPU | Physical port | Kernel timeout | Enabled reads with no receivers |
+|---|---|---|---:|---:|
+| 124 | c3:00.0 | 24 | 5,000 ms | 147 of 147 |
+| 147 | 88:00.0 | 24 | 5,008 ms | 146 of 146 |
+| 148 | 05:00.0 | 32 | 5,004 ms | 146 of 146 |
+
+All three guarded attempts rolled back to isolation. The healthy sibling
+on each switch showed all 16 receivers. The seven surviving GPUs per
+host retained their NVIDIA bindings and pre-existing CUDA clients and
+passed independent CUDA transfers. Server 148 also passed three
+bidirectional peer-copy pairs. No host reboot, shared driver reload,
+switch reset or link-width change was used.
+
+When deploying a recorder, verify the manifest and generator pins and
+check for a boot-specific bind mount on the generator before replacing
+any file. Keep the package used by the recovery service distinct from
+an upstream trial's private mount namespace. Verify the live process
+path, fresh heartbeat, same boot, journal drop count and the next
+controller tick. A runtime-only override must be packaged separately
+for the next boot.
