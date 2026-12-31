@@ -512,6 +512,10 @@ def select(e, incident, now):
     if any(a == 'missing' and u not in lost for u, a in reports):
         return skip('Conflicting GPU loss')
     if single:
+        if e['switch_fence'].get('downstream_rebuild') is True and (
+                fault != 'missing' or requested or sources or
+                any(g.get('recovery_action') != 'None' for g in visible.values())):
+            return dict(action='hold', reason='Need one missing GPU and healthy, contained survivors')
         bdf, port = plan['quarantine_gpu_bdfs'][0], plan['ports'][0]
         if sources - {port} or lost_paths or vanished - {bdf, bdf[:-1] + '1'}:
             return skip('Fault extends beyond the selected port')
@@ -766,7 +770,11 @@ def execute(worker, recheck, consume, enrollment):
     if 'LAB_GPU_CONTEXT_TRIAL' in os.environ:
         from continuity import recover
         return recover(worker, recheck, consume, enrollment, os.environ['LAB_GPU_CONTEXT_TRIAL'])
-    if e['switch_fence'].get('runtime_ports') is True:
+    rebuild = e['switch_fence'].get('downstream_rebuild', False)
+    if rebuild is not False:
+        from downstream import profile
+        profile(e)
+    if rebuild or e['switch_fence'].get('runtime_ports') is True:
         require(plan['action'] in ('recover_gpu', 'recover_switch') and
                 e['switch_fence'].get('branch_rebuild') is True, 'No shared-driver fallback')
         if plan['action'] == 'recover_gpu':

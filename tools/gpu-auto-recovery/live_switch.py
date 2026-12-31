@@ -239,6 +239,12 @@ def checked_tree(w, *, unloaded=False):
         mutable = allowed
     require(set(before) - mutable == set(now) - mutable, 'Outside-branch PCI population changed')
     for b in set(now) - mutable:
+        if (e['switch_fence'].get('downstream_rebuild') is True and p['action'] == 'recover_gpu'
+                and p['ports'] == [b] and w.r.get('downstream_removed') == b):
+            from downstream import same_windows
+            require(same_windows(before[b]['resource'], now[b]['resource']),
+                    'Reconstructed port windows changed')
+            continue  # sf.check_tree already matched the enrolled port identity above.
         require(all(now[b][k] == before[b][k] for k in sf.PCI_FIELDS + ('resource',)),
                 'Outside-branch allocation changed: ' + b)
     for b in allowed & set(now):

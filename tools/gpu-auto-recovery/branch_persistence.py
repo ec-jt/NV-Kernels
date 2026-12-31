@@ -58,10 +58,18 @@ def pinned(w):
     return sf.digest(PROFILE)
 
 
+def single_allowed(w):
+    if w.e['switch_fence'].get('downstream_rebuild') is True:
+        from downstream import profile
+        profile(w.e)
+        return True
+    return w.e['switch_fence'].get('runtime_ports') is True
+
+
 def sole_holder(w, rows):
     """Read-only process evidence. This cannot authorize a reset or a stop."""
     targets = w.plan['quarantine_gpu_bdfs']
-    single = w.plan.get('action') == 'recover_gpu' and w.e['switch_fence'].get('runtime_ports') is True
+    single = w.plan.get('action') == 'recover_gpu' and single_allowed(w)
     count = 1 if single else 2
     require(len(targets) == len(set(targets)) == count and
             len({rows[b][0] for b in targets}) == count, 'Ambiguous persistence devices')
@@ -99,8 +107,7 @@ def owner(w, rows):
     p = w.plan
     if p.get('action') == 'recover_gpu':
         u, = p['quarantine_gpu_uuids']
-        require(w.e['switch_fence'].get('runtime_ports') is True and
-                p == sf.single_plan(w.e, u, 'missing') and
+        require(single_allowed(w) and p == sf.single_plan(w.e, u, 'missing') and
                 rows[w.e['gpus'][u]['bdf']][1::2] == (3, 2),
                 'Missing independent, contained endpoint loss')
         return sole_holder(w, rows)

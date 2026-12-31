@@ -281,3 +281,77 @@ See the [field notes](REV4-FIELD-NOTES.md) for the observed result. A
 successful admission does not prove spontaneous fault containment. For
 that, retain survivor job identities and progress before, during and
 after a real loss, through CUDA teardown and rearm.
+
+## Reconstruct a single downstream bridge on a returned link
+
+The controller has an opt-in path for a failed GPU whose PCIe link trains
+again while Linux still owns the old bridge. It uses the existing kernel
+DPC guards and early GB202 ReBAR quirk. It requires no boot argument
+change on an already guarded rev4m1 host. The original rev4m1 archive
+predates this controller.
+
+### Enrollment
+
+Use a versioned, root-owned copy of all controller Python modules including
+`downstream.py`. Enable `switch_fence.downstream_rebuild` in the active
+host JSON alongside `enabled`, `live_first`, `per_gpu`, `branch_rebuild`,
+`guarded_ports` and `auto_rearm`. The profile requires eight verified
+RTX 5090s with their audio functions, ×8 or ×16 widths, four GPU-only
+pairs and matching kernel and UVM guard selectors. Leave `runtime_ports`
+and `reversible_port` unset. Rev5 uses its separate release interface.
+
+Check both recovery services with `systemctl cat`. A boot generator can
+bind the active configuration over the default host JSON. Pin the same
+release and configuration in both the timer's service and boot gate.
+Keep the original release, generator, settings and enrollment for review.
+Use the normal full validation for new enrollment. On a healthy, already
+armed host, a same-boot migration under the maintenance lock may add
+only the new flag and update the config digest in the enrollment after
+verifying all eight hardware profiles, controller registrations and
+guards. Preserve the arm time, attempt budget, history, holds and boot
+policy. Never migrate an in-flight, spent or reduced enrollment this way.
+
+The existing optional `persistence-release.json` must match the host,
+new config digest and hashes in `branch_persistence.FILES`. Only a
+verified sole holder can be paused and restored. A job using the lost
+GPU or an unknown owner blocks removal. Other GPU jobs stay running.
+Check service commands, the running timer and its next successful tick
+after reloading systemd. Verify the same configuration and a fresh
+enrollment after the next normal boot.
+
+### Recovery and limits
+
+1. A fresh single missing-GPU incident must pass the recorder, enrollment
+   and live confirmation checks. NVIDIA must report that exact device
+   lost (state 3) with its kernel guard closed (2). Corrected errors,
+   BAR differences or a missing UUID alone cannot authorize removal.
+2. Compare the real BAR0 and 64-bit BAR1 addresses with Linux resources.
+   Read BAR1 size from the physical ReBAR capability. Verify a stable,
+   private secondary bus, both DPC services, inactive containment,
+   expected GPU and unbound audio, and no pending transactions.
+3. Consume one attempt, require zero target users and unbind only its
+   NVIDIA function. Verify both functions have stopped bus mastering.
+   Remove just the downstream PCI bridge and its two children. Check
+   the complete remaining PCI inventory, driver identity, survivor
+   bindings, compute clients and journal before one parent-bus rescan.
+   The sibling stays attached. The kernel sizes BARs during discovery.
+   The controller never writes BARs, resets the switch or unloads NVIDIA.
+4. Require the original UUID and path, healthy guards, unchanged outside
+   allocations, matching hardware BARs, 64 MiB BAR0 and 32 GiB BAR1,
+   successful CUDA and peer tests and a stable observation window.
+   Normal health-based rearm follows. Inspect `downstream_before`,
+   `downstream_after`, `downstream_removed` and the continuity evidence
+   in the attempt's `result.json`. A failed operation requires review.
+   There is no second hardware attempt or automatic reboot.
+
+The motivating incident on December 30 returned to L0 after about 41 ms.
+The GPU later read back zero addresses and 256 MiB BAR1 while Linux
+retained a 32 GiB allocation. Rediscovering the endpoint fixed the BARs
+but retained the bridge's closed guard. Operator-directed downstream
+rediscovery restored the GPU. This is evidence for the mechanism. A
+natural recurrence is needed to verify automated recovery with live jobs.
+A physical link that stays down, a lost switch and scheduler restrictions
+on old Xids require independent handling.
+
+Run `python3 -B -m unittest test_downstream` from this directory for
+simulated configuration loss, stale guards, ownership races and failures.

@@ -98,6 +98,10 @@ def enrollment(new_attempt=False,after_boot=False):
   assert isinstance(config['switch_fence'].get('live_first',False),bool), 'Invalid live recovery mode'
   assert isinstance(config['switch_fence'].get('per_gpu',False),bool), 'Invalid GPU recovery mode'
   assert isinstance(config['switch_fence'].get('auto_rearm',False),bool), 'Invalid auto rearm mode'
+  assert type(config['switch_fence'].get('downstream_rebuild',False)) is bool
+  if config['switch_fence'].get('downstream_rebuild'):
+   import endpoint_recovery,downstream
+   downstream.profile(dict(e,switch_fence=config['switch_fence']))
   assert type(config['switch_fence'].get('runtime_ports',False)) is bool
   if config['switch_fence'].get('runtime_ports'):
    assert config['switch_fence'].get('branch_rebuild') is True and len(gpus)==8

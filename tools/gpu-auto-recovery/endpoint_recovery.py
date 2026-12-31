@@ -11,13 +11,16 @@ from switch_fence import require
 def target(w, *, allow_persistence):
     """Require independent RM loss and a closed PCI guard on this exact BDF."""
     u, = w.plan['quarantine_gpu_uuids']
-    require(w.e['switch_fence'].get('runtime_ports') is True and
-            w.plan == sf.single_plan(w.e, u, 'missing') and rev.selected(w) == u,
-            'Not a confirmed single endpoint loss')
+    require(w.plan == sf.single_plan(w.e, u, 'missing'), 'Not a confirmed single endpoint loss')
     g = w.e['gpus'][u]
     b = g['bdf']
-    require(read(ROOT / g['port'] / 'lab_gpu_isolation') == 'released',
-            'Unexpected runtime gate')
+    if w.e['switch_fence'].get('downstream_rebuild') is True:
+        import downstream
+        downstream.profile(w.e)
+    else:
+        require(w.e['switch_fence'].get('runtime_ports') is True and rev.selected(w) == u
+                and read(ROOT / g['port'] / 'lab_gpu_isolation') == 'released',
+                'Unexpected runtime gate')
     rows = branch.witness()
     require(b in rows and rows[b][1] == 3 and rows[b][3] == 2,
             'Target not independently lost and closed')
@@ -39,6 +42,12 @@ class Survivors:
 
     def check(self, w, step):
         self.proof.check(w)
+        if step == 'bridge_absent':
+            # reconstruct() immediately compares the full tree minus the
+            # selected bridge and its two children before permitting rescan.
+            require(w.e['switch_fence'].get('downstream_rebuild') is True,
+                    'Unexpected bridge removal')
+            return
         live.checked_tree(w)
         if step == 'before_detach':
             now = target(w, allow_persistence=False)
@@ -73,6 +82,10 @@ def recover(w, recheck, consume, enrollment):
     live.checked_tree(w)
     initial = target(w, allow_persistence=True)
     proof = Survivors(w, initial)
+    rebuild = e['switch_fence'].get('downstream_rebuild') is True
+    if rebuild:
+        import downstream
+        downstream.preflight(w)
     recheck()
     proof.check(w, 'authorization')
     require(target(w, allow_persistence=True) == initial, 'Target changed before recovery')
@@ -84,7 +97,10 @@ def recover(w, recheck, consume, enrollment):
     try:
         if w.r.get('persistence_owner'):
             persistence.pause(w, initial)
-        rev.recover_endpoint(w, enrollment, continuity=proof)
+        if rebuild:
+            downstream.reconstruct(w, proof)
+        else:
+            rev.recover_endpoint(w, enrollment, continuity=proof)
     finally:
         if w.r.get('persistence_stop_requested'):
             persistence.resume(w)
@@ -93,6 +109,8 @@ def recover(w, recheck, consume, enrollment):
             'Missing survivor validation')
     if w.r['live_recovered']:
         branch.verify_enrollment(e)
+        if rebuild:
+            w.resource_check(e['gpus'])
     w.r.update(managed_after=w.r['managed_before'], vllm_after=w.r['vllm_before'],
                survivor_admission_opened=True, passed=True)
     w.phase('gpu_recovered_validated' if w.r['live_recovered'] else 'gpu_isolation_validated')

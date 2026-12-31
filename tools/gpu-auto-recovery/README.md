@@ -7,7 +7,8 @@ and promotion of a validated boot to the persistent default.
 Start with the [rev4m1 setup and rollback guide](REV4M1-SETUP.md) for
 the matched build, inactive staging, SISC drain, eight-port boot and
 current-boot enrollment. See the [model profiles](REV4.md#rev4m1-gpu-profiles)
-before reusing any existing boot policy.
+before reusing any existing boot policy. For guarded RTX 5090 hosts see
+[single downstream bridge recovery and BAR readback](REV4M1-SETUP.md#reconstruct-a-single-downstream-bridge-on-a-returned-link).
 
 See the [rev4 trial notes](REV4-FIELD-NOTES.md) for the candidate hardware
 checks, BIOS AER readback and gated eight-port test.
