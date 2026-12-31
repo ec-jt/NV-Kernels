@@ -372,3 +372,38 @@ verifier identify that deployment only. New images containing
   heartbeat, SISC card blocks, registration, recovery timer, unused
   attempt and a successful controller tick. A cold start cannot prove
   automatic recovery from a spontaneous link loss.
+
+## Persist the controller independently of the storage profile
+
+The original rev5 generator selects the boot gate, host config, branch
+guard, recorder and workload mounts. A second generator from
+`rev5-controller/controller_pin.py` selects a versioned controller for
+`lab-gpu-recover.service` only. Its repository copy is inert. A reviewed
+root-owned installation replaces the single `PROFILE = None` line with a
+Python literal containing these deployment pins.
+
+| Field | Value |
+|---|---|
+| `host_uuid`, `release`, `marker` | The specific DMI UUID, kernel release and exact existing rev5 command line marker |
+| `generator`, `installed` | Absolute original and additional generator paths under `/etc/systemd/system-generators` |
+| `commit` | Full controller source commit recorded in the candidate manifest |
+| `packages` | Map from each accepted original manifest SHA-256 to its original `deployment` config path, new `package` directory and new manifest `sha256` |
+
+Stage one root-owned directory per approved profile. Use the tested
+controller modules and preserve profile-specific files and guard binaries.
+Pin the complete directory in `manifest.json`, recording the
+`controller_commit`, `release`, `host_uuid`, `config` SHA-256 and `files`
+map. Test the generated drop-in and verify both manifests in the same
+read-only host-config binding used by the service. The original pre-start
+checks run first. The additional check rejects config changes, a stale
+selection, unexpected files and mismatched hashes.
+
+On a host with a storage hold, preserve the separate storage-held and
+admitted packages. The active profile must still pass its own storage
+checks before SISC starts. This generator grants no mount permission.
+Keep the original packages as rollback copies. After a daemon reload and
+again after a cold boot, compare the service's `ExecStart`, both
+verification steps and selected package digest against the release record.
+Confirm a successful fresh tick and a current-boot enrollment. To revert
+during maintenance, remove only the additional generator and reload the
+unit definitions, then verify the original selection and a fresh tick.
