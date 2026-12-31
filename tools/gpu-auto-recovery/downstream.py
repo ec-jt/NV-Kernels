@@ -6,7 +6,7 @@ import branch_recovery as branch
 import live_switch as live
 import reversible as rev
 import switch_fence as sf
-from executor import ROOT, pci, read
+from executor import ROOT, assigned, pci, read
 from switch_fence import require
 from switch_windows import BUSES, bars, dpc
 
@@ -76,6 +76,58 @@ def inspect(snapshot, b):
     require(rev.verify_profile(snapshot, b)[0] == '0x2b85', 'Unsupported BAR layout')
     with (ROOT / b / 'config').open('rb', buffering=0) as f:
         return decode(f, snapshot[b]['resource'])
+
+
+def bridge_decode(f, port, b, resource):
+    """Check the actual Type 1 routing and windows, including high address bits."""
+    require(get(f, 0) == 0x405211f8 and get(f, 14, 1) & 127 == 1
+            and get(f, 4, 2) & 2, 'Unexpected or disabled Switchtec bridge')
+    child = int(b[5:7], 16)
+    require(child and get(f, 0x18) & 0xffffff ==
+            int(port[5:7], 16) | child << 8 | child << 16, 'Changed downstream bus')
+    mem, pref = get(f, 0x20), get(f, 0x24)
+    require(pref & 0x000f000f == 0x00010001, 'Expected 64-bit prefetch window')
+    windows = [((mem & 0xfff0) << 16, mem | 0xfffff),
+               (get(f, 0x28) << 32 | (pref & 0xfff0) << 16,
+                get(f, 0x2c) << 32 | pref | 0xfffff)]
+    for i, (lo, hi) in enumerate(windows):
+        require(lo <= hi and any(assigned(row) and row[:2] == (lo, hi)
+                and bool(row[2] & 0x2000) == bool(i) for row in bars(resource)[7:]),
+                'Hardware bridge window differs from Linux')
+    return windows
+
+
+def runtime_bridge(w, u):
+    """The runtime gate owns guard reset and rediscovery. Never remove its port."""
+    g = w.e['gpus'][u]
+    port, b = g['port'], g['bdf']
+    require(w.e['switch_fence'].get('runtime_ports') is True and rev.selected(w) == u
+            and not dpc(w.plan['root_port'], False)[0] & 0x19
+            and not dpc(port)[0] & 0x19, 'DPC busy or unexpected runtime port')
+    resource = read(ROOT / port / 'resource')
+    require(resource == w.r['pci_before'][port]['resource'], 'Runtime bridge allocation changed')
+    with (ROOT / port / 'config').open('rb', buffering=0) as f:
+        return bridge_decode(f, port, b, resource)
+
+
+def runtime_bars(w, u, *, staged):
+    """Compare physical BARs before allowing probe and again after binding."""
+    windows = runtime_bridge(w, u)
+    b = w.e['gpus'][u]['bdf']
+    now = pci()
+    state = inspect(now, b)
+    w.r['release_attempt']['staged_bars' if staged else 'bound_bars'] = state
+    w.save()
+    require(state['addresses'] == state['assigned'] and state['bar1_size'] == 32 << 30,
+            'Hardware BAR0/BAR1 or ReBAR differs from Linux: ' + b)
+    for (lo, hi), row in zip(windows, bars(now[b]['resource'])[:2]):
+        require(lo <= row[0] <= row[1] <= hi, 'BAR outside the hardware bridge window')
+    # A staged function can have memory decode off. Never accept active DMA.
+    if staged:
+        require(not state['master'] and now[b]['driver'] is None
+                and read(ROOT / b / 'driver_override') == rev.STAGED, 'Unsafe staged GPU')
+    else:
+        require(state['valid'] and now[b]['driver'] == 'nvidia', 'GPU decode or binding missing')
 
 
 def audit(e, gpus):

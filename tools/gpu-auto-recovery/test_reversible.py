@@ -1,7 +1,7 @@
 """Exercise port ownership, local recovery, rebuild and negative paths."""
 import copy
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import executor
 import gpu_recovery as gpu
@@ -232,19 +232,43 @@ class Reversible(unittest.TestCase):
                     rev.release_once(self.w, 'gpu0', True)
             write.assert_not_called()
 
-    def test_runtime_release_at_enrolled_width(self):
+    @patch('downstream.runtime_bridge')
+    @patch('downstream.runtime_bars')
+    def test_runtime_release_at_enrolled_width(self, check, bridge):
         self.runtime_width().write_text('16\n')
-        self.check_release('0x2b85', '0x22e8', command='release x8', negotiated=8)
+        self.check_release('0x2b85', '0x22e8', command='release x8', negotiated=8, bind=True)
+        bridge.assert_called_once_with(self.w, 'gpu0')
+        self.assertEqual(check.call_args_list, [call(self.w, 'gpu0', staged=True),
+                                                call(self.w, 'gpu0', staged=False)])
         self.assertEqual(self.w.r['release_attempt']['boot_width'], 16)
         self.assertEqual(self.w.r['release_attempt']['negotiated_width'], 8)
 
-    def test_no_bind_below_enrolled_width(self):
+    @patch('downstream.runtime_bridge')
+    def test_no_bind_below_enrolled_width(self, bridge):
         self.runtime_width().write_text('16\n')
         with self.assertRaisesRegex(ValueError, 'Incomplete release'):
             self.check_release('0x2b85', '0x22e8', command='release x8', negotiated=4)
         self.w.resource_check.assert_not_called()
 
-    def check_release(self, model, sound, swap=False, command='release', negotiated=16):
+    @patch('downstream.runtime_bridge')
+    @patch('downstream.runtime_bars', side_effect=ValueError('stale BAR1'))
+    def test_stale_runtime_bar_keeps_probe_blocked(self, check, bridge):
+        self.runtime_width(16)
+        with self.assertRaisesRegex(ValueError, 'stale BAR1'):
+            self.check_release('0x2b85', '0x22e8')
+        b = self.e['gpus']['gpu0']['bdf']
+        self.assertEqual(executor.read(self.root / b / 'driver_override'), rev.STAGED)
+        check.assert_called_once_with(self.w, 'gpu0', staged=True)
+
+    @patch('downstream.runtime_bridge', side_effect=ValueError('bridge changed'))
+    def test_bad_bridge_stops_before_release(self, bridge):
+        self.runtime_width(16)
+        with self.assertRaisesRegex(ValueError, 'bridge changed'):
+            self.check_release('0x2b85', '0x22e8')
+        self.assertEqual(executor.read(self.ctl), 'isolated')
+        self.assertNotIn('release_attempt', self.w.r)
+
+    def check_release(self, model, sound, swap=False, command='release', negotiated=16, bind=False):
         bdf = self.e['gpus']['gpu0']['bdf']
         audio = bdf[:-1] + '1'
         self.device((self.root / self.port).resolve(), audio, '0x10de', '0x040300')
@@ -264,6 +288,8 @@ class Reversible(unittest.TestCase):
                     (self.root / audio / 'device').write_text('0x22e9')
             elif path.name == 'bind':
                 w.resource_check.assert_called_once()
+                if bind:
+                    (self.root / bdf / 'driver').mkdir()
             else:
                 path.write_text(value)
 

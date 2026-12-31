@@ -120,6 +120,32 @@ receiver, an inaccessible switch or a global driver failure may still
 require hardware service. This trial does not inject DPC, cycle slot
 power, write firmware or schedule recovery reboots.
 
+## Physical BAR checks on an RTX 5090 return
+
+Use the rev5 runtime enrollment. Leave the rev4m1-only
+`downstream_rebuild` flag unset. Install `downstream.py` alongside
+`reversible.py` in the hash-checked controller bundle. The runtime kernel
+owns the downstream bridge. Its release clears the local fault latch,
+trains the link and rediscovers only the GPU and audio functions in the
+existing windows. Removing the bridge would also remove its isolation
+control.
+
+Before release the controller checks DPC, physical bus routing and both
+memory windows against the current Linux allocations. While both functions
+are still staged it verifies that the GPU cannot initiate DMA, reads the
+actual BAR0 and BAR1 addresses, checks the 32 GiB BAR1 size in the ReBAR
+capability and verifies window coverage. It checks again after NVIDIA
+binds, including memory decode. The attempt record contains `staged_bars`
+and `bound_bars` under `release_attempt` when those checks run. A mismatch
+blocks admission. The controller never programs a live BAR or retries a
+failed release.
+
+If the link stays in Detect, no GPU configuration space is available.
+Confirm that the port rolled back to isolated and empty, that all other
+bindings and client identities survived, and that the remaining cards pass
+CUDA and bidirectional peer checks. Keep the existing fence and recovery
+budget when an operator checks an already isolated position.
+
 ## Recovery after an intentional width change
 
 Re-enroll a changed port only after validating the running GPU and

@@ -28,6 +28,42 @@ def image(lo=0xb8000000, mid=12, hi=0x118, index=15):
 
 
 class RegisterTests(unittest.TestCase):
+    def test_runtime_window_decode(self):
+        cfg = bytearray.fromhex(
+            'f81152400704100000000406100001000000000000000000c2c3c300d1d10000'
+            '00c000c4010001140801000010010000')
+        windows = [(0xc0000000, 0xc40fffff, 0x200), (0x10800000000, 0x110140fffff, 0x2200)]
+        res = '0 0 0\n' * 13 + resources(*windows)
+        def decode(data):
+            return ds.bridge_decode(io.BytesIO(data), '0000:c2:00.0', '0000:c3:00.0', res)
+        self.assertEqual(decode(cfg), [x[:2] for x in windows])
+        for index in (0, 4, 14, 24, 25, 26, 33, 35, 36, 40, 44):
+            changed = cfg.copy()
+            changed[index] ^= 2 if index == 4 else 1
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                decode(changed)
+
+    def test_runtime_staged_and_bound_readback(self):
+        w = Mock(e={'gpus': {'u': {'bdf': 'b'}}}, r={'release_attempt': {}})
+        row = dict(resource=RESOURCE, driver=None)
+        windows = [(v[0], v[1]) for v in ds.bars(RESOURCE)]
+        with patch.object(ds, 'runtime_bridge', return_value=windows), \
+                patch.object(ds, 'pci', return_value={'b': row}), \
+                patch.object(ds, 'read', return_value=reversible.STAGED), \
+                patch.object(ds, 'inspect') as inspect:
+            for cfg, cmd, staged, valid in (
+                    (image(), 0, True, True), (image(), 6, True, False),
+                    (image(lo=0), 0, True, False), (image(index=8), 0, True, False),
+                    (image(), 0, False, False), (image(), 6, False, True)):
+                cfg[4] = cmd
+                row['driver'] = None if staged else 'nvidia'
+                inspect.return_value = ds.decode(io.BytesIO(cfg), RESOURCE)
+                if valid:
+                    ds.runtime_bars(w, 'u', staged=staged)
+                else:
+                    with self.assertRaises(ValueError):
+                        ds.runtime_bars(w, 'u', staged=staged)
+
     def test_high_address_and_zeroed_hardware(self):
         restored = ds.decode(io.BytesIO(image()), RESOURCE)
         self.assertTrue(restored['valid'])

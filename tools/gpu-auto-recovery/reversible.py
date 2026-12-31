@@ -159,6 +159,10 @@ def release_once(w, u, loaded):
     require(not w.r.get('release_attempt') and read(ctl) == 'isolated' and empty(w, port),
             'Retry spent or gate not closed')
     command, boot_width = release_command(w, u, ctl)
+    check_bars = w.e['switch_fence'].get('runtime_ports') is True and model == '0x2b85'
+    if check_bars:
+        import downstream
+        downstream.runtime_bridge(w, u)
     w.r['release_attempt'] = dict(uuid=u, port=port, driver_kept=loaded,
                                   boot_width=boot_width, enrolled_width=g['width'], command=command)
     w.phase('releasing_isolated_gpu')
@@ -188,6 +192,8 @@ def release_once(w, u, loaded):
                 and w.config_valid(name), 'Staged function mismatch')
     control(w, u)
     w.resource_check({u: g})
+    if check_bars:
+        downstream.runtime_bars(w, u, staged=True)
     write(w, ROOT / b / 'driver_override', '')
     live.checked_tree(w, unloaded=not loaded)
     if loaded and not (ROOT / b / 'driver').exists():
@@ -198,6 +204,8 @@ def release_once(w, u, loaded):
             if last.get('rc') != 1 or '[Errno ' not in last.get('err', ''):
                 raise
             w.r['bind_error'] = True
+    if check_bars and loaded and (ROOT / b / 'driver').exists():
+        downstream.runtime_bars(w, u, staged=False)
     w.r['release_attempt']['result'] = 'staged'
     w.save()
     return True
@@ -284,6 +292,8 @@ def recover_endpoint(w, enrollment, *, continuity=None):
         sf.persist_pair(w, enrollment, drained=True, targets=[w.e['gpus'][u]['bdf']])
         w.r['disabled_ports'] = [port]
     expected = sorted(set(w.e['gpus']) - failed)
+    if not failed and 'staged_bars' in w.r.get('release_attempt', {}):
+        require('bound_bars' in w.r['release_attempt'], 'Returned GPU lacked BAR verification')
     w.r.update(failed_uuids=sorted(failed), expected_after_recovery=expected,
                live_recovered=not failed)
     live.checked_tree(w)
